@@ -8,6 +8,9 @@
 // Flow:  home --press--> task --press--> "Done?" --press--> done --> home (no task)
 //        home with no task --press--> smile and nod
 //
+// New task: a phone writes one short text over BLE, or POSTs it over Wi-Fi (see those sections).
+// It replaces the stored task. The waving hand shows on the home screen until the task is opened.
+//
 // Input:
 //   * BOOT button on GPIO9 (active low)
 //   * serial monitor 115200: Enter = press, "n" = re-arm "Fold laundry", "t <text>" = set task
@@ -17,7 +20,16 @@
 #include <Adafruit_SSD1306.h>
 #include <Preferences.h>
 #include <time.h>
+#include <NimBLEDevice.h>
+#if __has_include("secrets.h")
+#include "secrets.h"        // WIFI_SSID, WIFI_PASS (gitignored)
+#define HAVE_WIFI 1
+#include <WiFi.h>
+#include <WebServer.h>
+#include <ESPmDNS.h>
+#endif
 #include "toaster_faces30.h"
+#include "wave_hands.h"
 
 #ifndef BUILD_EPOCH_LOCAL
 #define BUILD_EPOCH_LOCAL 0UL
@@ -45,6 +57,11 @@
   #define TAIL_LEFT 1
   #define NOD_STEP 1
   #define CONFIRM_FULLBOX 1            // "Done?" gets the whole window so it can be size 2
+  #define WV_SCALE 2                   // hand from the 8x8 frames at 2x (16x16), face nudged left to make room
+  #define WV_X1 54
+  #define WV_X2 53                     // half a cell (1px at 2x) left of frame 1, so the wrist stays put
+  #define WV_Y 16
+  #define WV_FACE_SHIFT (-6)
 #else
   #define VIEW_X 0
   #define VIEW_Y 0
@@ -63,7 +80,13 @@
   #define TAIL_LEFT 0
   #define NOD_STEP 2
   #define CONFIRM_FULLBOX 0
+  #define WV_SCALE 4                   // wave_hands.h placement: wrist at (112,48), frames 94 / 92, y 16
+  #define WV_X1 WAVE_F1_X
+  #define WV_X2 WAVE_F2_X
+  #define WV_Y WAVE_Y
+  #define WV_FACE_SHIFT 0
 #endif
+
 
 enum State { HOME, TASK, CONFIRM };
 
@@ -221,9 +244,10 @@ void drawBox(int p, const String& text, bool tail = true, bool full = false) {
     oled.drawLine(VIEW_X + bx, VIEW_Y + ty - 3, VIEW_X + bx - 3, VIEW_Y + ty, SSD1306_WHITE);
     oled.drawLine(VIEW_X + bx - 3, VIEW_Y + ty, VIEW_X + bx, VIEW_Y + ty + 3, SSD1306_WHITE);
 #else
-    oled.drawFastHLine(VIEW_X + bx + 11, VIEW_Y + by + bh, 8, SSD1306_BLACK);   // gap for the tail
-    oled.drawLine(VIEW_X + bx + 10, VIEW_Y + by + bh, VIEW_X + bx + 15, VIEW_Y + by + bh + 3, SSD1306_WHITE);
-    oled.drawLine(VIEW_X + bx + 15, VIEW_Y + by + bh + 3, VIEW_X + bx + 20, VIEW_Y + by + bh, SSD1306_WHITE);
+    int row = VIEW_Y + by + bh - 1;                              // the box's bottom border row
+    oled.drawFastHLine(VIEW_X + bx + 11, row, 9, SSD1306_BLACK); // open the border under the tail
+    oled.drawLine(VIEW_X + bx + 10, row, VIEW_X + bx + 15, row + 3, SSD1306_WHITE);
+    oled.drawLine(VIEW_X + bx + 15, row + 3, VIEW_X + bx + 20, row, SSD1306_WHITE);
 #endif
   }
   drawBoxText(text, bx, by, bw, bh);
@@ -247,12 +271,25 @@ struct Idle {
 } idle;
 
 // ---------- scenes ----------
-void showHome(Eyes e, int nodY = 0) {
+// The owner's waving hand, right of the face. Frame 0/1 alternate; the wrist stays on one point.
+void drawHand(int frame) {
+  const uint8_t* a = frame ? wave_hand_f2_8x8 : wave_hand_f1_8x8;
+  int x = VIEW_X + (frame ? WV_X2 : WV_X1), y = VIEW_Y + WV_Y;
+  for (int r = 0; r < 8; r++) {
+    uint8_t b = pgm_read_byte(a + r);
+    for (int c = 0; c < 8; c++)
+      if (b >> (7 - c) & 1) oled.fillRect(x + c * WV_SCALE, y + r * WV_SCALE, WV_SCALE, WV_SCALE, SSD1306_WHITE);
+  }
+}
+
+// waveFrame: -1 = no hand, 0/1 = hand frame.
+void showHome(Eyes e, int nodY = 0, int waveFrame = -1) {
   oled.clearDisplay();
 #if SHOW_DATE
   drawDateTime();
 #endif
-  drawFace(e, M_SMILE, HOME_SCALE, HOME_OX, HOME_OY + nodY);
+  drawFace(e, M_SMILE, HOME_SCALE, HOME_OX + (waveFrame >= 0 ? WV_FACE_SHIFT : 0), HOME_OY + nodY);
+  if (waveFrame >= 0) drawHand(waveFrame);
   oled.display();
 }
 
@@ -264,26 +301,33 @@ void showTask(Eyes e, const String& text) {
 }
 
 // Face at step i of n between home (big) and speaker (1x, bottom-left). i=0 home, i=n speaker.
-void showFaceStep(Eyes e, Mouth m, int i, int n) {
+void drawFaceStep(Eyes e, Mouth m, int i, int n) {
   int s = HOME_SCALE - (HOME_SCALE - 1) * i / n;
   int ox = HOME_OX + (SPK_OX - HOME_OX) * i / n;
   int oy = HOME_OY + (SPK_OY - HOME_OY) * i / n;
-  oled.clearDisplay();
   drawFace(e, m, s, ox, oy);
+}
+
+void showFaceStep(Eyes e, Mouth m, int i, int n) {
+  oled.clearDisplay();
+  drawFaceStep(e, m, i, n);
   oled.display();
 }
 
 // ---------- animations (blocking; input is dropped while they run) ----------
+// The mouth keeps talking the whole time: the face shrinks to the corner and the dialogue
+// box opens out of it while it talks. The box starts once the face is small enough not to collide.
 void animTaskIn() {
-  const Mouth talk[] = {M_FLAT, M_WIDE_TALK, M_SMALL_O, M_BIG_O, M_WIDE_TALK};
-  for (Mouth m : talk) { showFaceStep(E_OPEN, m, 0, HOME_SCALE - 1); delay(170); }
-  for (int i = 1; i <= HOME_SCALE - 1; i++) { showFaceStep(E_OPEN, M_SMILE, i, HOME_SCALE - 1); delay(90); }
-  for (int p = 1; p <= 4; p++) {
+  const Mouth talk[] = {M_FLAT, M_WIDE_TALK, M_SMALL_O, M_BIG_O, M_WIDE_TALK, M_SMALL_O, M_BIG_O, M_WIDE_TALK};
+  const int F = sizeof(talk) / sizeof(talk[0]), n = HOME_SCALE - 1;
+  for (int f = 0; f < F; f++) {
+    int i = min(n, max(0, f - 1));      // shrink step: starts on frame 2
+    int p = min(4, max(0, f - 2));      // box size 0..4: starts on frame 3
     oled.clearDisplay();
-    drawBox(p, task);
-    drawFace(E_OPEN, M_SMILE, 1, SPK_OX, SPK_OY);
+    if (p > 0) drawBox(p, task);
+    drawFaceStep(E_OPEN, talk[f], i, n);
     oled.display();
-    delay(80);
+    delay(110);
   }
 }
 
@@ -297,16 +341,111 @@ void animNod() {
   for (int d : bob) { showHome(E_OPEN, d * NOD_STEP); delay(110); }
 }
 
+// ---------- BLE: phone writes the current task ----------
+// Service a4d70001-..., characteristic a4d70002-... (write / write-without-response / read).
+// Write one short UTF-8 text (max 40 chars). Empty write clears the task. A new task replaces
+// the old one: the watch never holds a queue. Callbacks run on the BLE task, so they only hand
+// the text to loop() through a flag.
+#define SVC_UUID  "a4d70001-7a5c-4e3b-9c1f-0add7a5c0001"
+#define TASK_UUID "a4d70002-7a5c-4e3b-9c1f-0add7a5c0001"
+static char pendingTask[48];
+static volatile bool pendingFlag = false;
+NimBLECharacteristic* taskChar = nullptr;
+
+class TaskWrite : public NimBLECharacteristicCallbacks {
+  void onWrite(NimBLECharacteristic* c, NimBLEConnInfo& info) override {
+    std::string v = c->getValue();
+    size_t n = v.size() > 40 ? 40 : v.size();
+    memcpy(pendingTask, v.data(), n);
+    pendingTask[n] = 0;
+    pendingFlag = true;
+  }
+};
+
+void bleBegin() {
+  char name[24];
+  snprintf(name, sizeof(name), "ADD Watch %04X", (unsigned)(ESP.getEfuseMac() >> 32) & 0xFFFF);
+  NimBLEDevice::init(name);
+  NimBLEServer* server = NimBLEDevice::createServer();
+  NimBLEService* svc = server->createService(SVC_UUID);
+  taskChar = svc->createCharacteristic(TASK_UUID,
+      NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
+  taskChar->setCallbacks(new TaskWrite());
+  taskChar->setValue(task.c_str());
+  svc->start();
+  NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
+  adv->setName(name);
+  adv->addServiceUUID(SVC_UUID);
+  adv->start();
+  Serial.printf("BLE advertising as \"%s\"\n", name);
+}
+
+// ---------- Wi-Fi: POST a task on the home network ----------
+// curl -X POST -H "Content-Type: text/plain" --data-binary "Fold laundry" http://addwatch-XXXX.local/task
+// GET /task returns the current task. Same rules as BLE: replace, max 40 chars, empty clears.
+// Credentials live in secrets.h (gitignored); without it the watch is BLE-only.
+#ifdef HAVE_WIFI
+WebServer http(80);
+static bool httpUp = false;
+static char hostName[24];
+
+void wifiBegin() {
+  snprintf(hostName, sizeof(hostName), "addwatch-%04x", (unsigned)(ESP.getEfuseMac() >> 32) & 0xFFFF);
+  WiFi.mode(WIFI_STA);
+  WiFi.setHostname(hostName);
+  WiFi.setTxPower(WIFI_POWER_8_5dBm);    // C3 Super Mini boards: full power breaks the auth handshake
+  WiFi.onEvent([](arduino_event_id_t, arduino_event_info_t info) {   // 15 = bad password / handshake timeout, 201 = AP not found, 202 = auth failed
+    Serial.printf("wifi disconnect reason=%d\n", info.wifi_sta_disconnected.reason);
+  }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+  WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);   // full scan, strongest AP first: the joins that worked followed a full scan
+  WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  http.on("/task", HTTP_GET, []() { http.send(200, "text/plain", task); });
+  http.on("/task", HTTP_POST, []() {
+    String t = http.hasArg("plain") ? http.arg("plain") : http.arg("t");
+    t = t.substring(0, 40);
+    memcpy(pendingTask, t.c_str(), t.length() + 1);
+    pendingFlag = true;
+    http.send(200, "text/plain", "ok");
+  });
+}
+
+void wifiLoop() {
+  static uint32_t lastLog = 0;
+  if (millis() - lastLog > 30000) {   // status: 3 = connected, 6 = disconnected, 1 = SSID not found
+    lastLog = millis();
+    Serial.printf("wifi status=%d ip=%s\n", WiFi.status(), WiFi.localIP().toString().c_str());
+  }
+  if (WiFi.status() != WL_CONNECTED) { httpUp = false; return; }
+  if (!httpUp) {
+    http.begin();
+    MDNS.begin(hostName);
+    httpUp = true;
+    Serial.printf("Wi-Fi up: http://%s.local/task  (%s)\n", hostName, WiFi.localIP().toString().c_str());
+  }
+  http.handleClient();
+}
+#else
+void wifiBegin() {}
+void wifiLoop() {}
+#endif
+
 // ---------- state machine ----------
 State state = HOME;
 uint32_t confirmAt = 0;
 uint32_t lastMinute = 0xFFFFFFFF;
+uint32_t waveStart = 0;
+bool waving = false;
+int lastWave = -2;
 Eyes lastEyes = E_HALF;   // E_HALF is never produced by idle, so it forces a redraw
 
 void enter(State s) {
   state = s;
   lastEyes = E_HALF;
   lastMinute = 0xFFFFFFFF;
+  lastWave = -2;
+  if (s != HOME) waving = false;
   if (s == CONFIRM) {
     oled.clearDisplay();
     drawBox(4, "Done?", true, CONFIRM_FULLBOX);
@@ -330,17 +469,43 @@ void setup() {
   task = prefs.getString("task", "");
   Serial.printf("task = \"%s\"\n", task.c_str());
   enter(HOME);   // the stored task waits for a press, as when switched back on
+  waving = task.length() > 0 && prefs.getBool("new", false);   // unread task: keep waving after power-up
+  waveStart = millis();
+  bleBegin();
+  wifiBegin();
 }
 
 void loop() {
   bool press = pressed();
+  wifiLoop();
+  if (pendingFlag) {                       // new task from the phone: replace, go home, wave
+    String t = String(pendingTask);
+    t.trim();
+    pendingFlag = false;
+    setTask(t);
+    if (taskChar) taskChar->setValue(task.c_str());
+    enter(HOME);
+    waving = t.length() > 0;                // hand waves until the task is opened
+    waveStart = millis();
+    prefs.putBool("new", waving);
+  }
   switch (state) {
     case HOME: {
       Eyes e = idle.eyes(true);
       uint32_t minute = nowEpoch() / 60;
-      if (e != lastEyes || (SHOW_DATE && minute != lastMinute)) { showHome(e); lastEyes = e; lastMinute = minute; }
+      int wf = -1;
+      if (waving) {
+        wf = ((millis() - waveStart) / WAVE_FRAME_MS) % 2;
+      }
+      if (e != lastEyes || wf != lastWave || (SHOW_DATE && minute != lastMinute)) {
+        showHome(e, 0, wf); lastEyes = e; lastMinute = minute; lastWave = wf;
+      }
       if (press) {
-        if (task.length()) { animTaskIn(); flushInput(); enter(TASK); }
+        if (task.length()) {
+          waving = false;
+          prefs.putBool("new", false);
+          animTaskIn(); flushInput(); enter(TASK);
+        }
         else { animNod(); flushInput(); enter(HOME); }
       }
       break;

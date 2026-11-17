@@ -1,2 +1,3 @@
 toaster-face
 .DS_Store
+firmware/toaster_fw/secrets.h

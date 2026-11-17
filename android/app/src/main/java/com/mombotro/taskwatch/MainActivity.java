@@ -2,34 +2,16 @@ package com.mombotro.taskwatch;
 
 import android.Manifest;
 import android.app.Activity;
-import android.bluetooth.BluetoothAdapter;
-import android.bluetooth.BluetoothDevice;
-import android.bluetooth.BluetoothGatt;
-import android.bluetooth.BluetoothGattCallback;
-import android.bluetooth.BluetoothGattCharacteristic;
-import android.bluetooth.BluetoothGattService;
-import android.bluetooth.BluetoothManager;
-import android.bluetooth.BluetoothProfile;
-import android.bluetooth.le.BluetoothLeScanner;
-import android.bluetooth.le.ScanCallback;
-import android.bluetooth.le.ScanRecord;
-import android.bluetooth.le.ScanResult;
-import android.bluetooth.le.ScanSettings;
-import android.content.Context;
-import android.content.SharedPreferences;
+import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.os.Bundle;
-import android.os.Handler;
-import android.os.Looper;
-import android.os.ParcelUuid;
 import android.text.InputFilter;
 import android.text.InputType;
 import android.view.Gravity;
-import android.view.View;
 import android.view.inputmethod.EditorInfo;
 import android.widget.Button;
 import android.widget.EditText;
@@ -40,24 +22,21 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 
 import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
-import java.util.UUID;
 
 /**
- * Sends one short task to the ADD Task Watch over BLE. The watch holds a single task: a new
- * write replaces it, and an empty write clears it. Service and characteristic UUIDs match
- * firmware/toaster_fw/toaster_fw.ino.
+ * The screen for Task Watch. The Bluetooth link, the task list and the notifications live in
+ * WatchService so they keep working with the screen off. This activity only shows state and
+ * sends commands.
  */
 public class MainActivity extends Activity {
-    static final UUID SVC = UUID.fromString("a4d70001-7a5c-4e3b-9c1f-0add7a5c0001");
-    static final UUID TASK = UUID.fromString("a4d70002-7a5c-4e3b-9c1f-0add7a5c0001");
-    static final int MAX_BYTES = 40;
+    static final int MAX_BYTES = WatchService.MAX_BYTES;
     static final int REQ_PERM = 1;
-    static final String PREF_LAST = "last_address";
 
     static final int BG = Color.parseColor("#0E1418");
     static final int FG = Color.parseColor("#E8F1F5");
@@ -65,23 +44,10 @@ public class MainActivity extends Activity {
     static final int CYAN = Color.parseColor("#31D8FF");
     static final int PANEL = Color.parseColor("#17222A");
 
-    final Handler ui = new Handler(Looper.getMainLooper());
-    final Map<String, BluetoothDevice> found = new LinkedHashMap<>();
-    final Map<String, Integer> rssi = new LinkedHashMap<>();
-    final Map<String, String> names = new LinkedHashMap<>();
-
-    BluetoothAdapter adapter;
-    BluetoothLeScanner scanner;
-    BluetoothGatt gatt;
-    BluetoothGattCharacteristic taskChar;
-    SharedPreferences prefs;
-    boolean scanning, connecting, discoveryStarted;
-    String connectedAddress;
-
-    TextView status;
-    LinearLayout watchList;
+    TextView status, onWatch;
+    LinearLayout watchList, queueList, doneList;
     EditText input;
-    Button send, clear;
+    Button add, sendNow, clear, clearDone;
     ImageButton[] iconBtns;
     int selectedIcon = 0;          // 0 = none, else chore icon id
     String lastPrefill = "";
@@ -89,7 +55,6 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
-        prefs = getSharedPreferences("taskwatch", MODE_PRIVATE);
         buildUi();
     }
 
@@ -112,6 +77,16 @@ public class MainActivity extends Activity {
         return g;
     }
 
+    Button button(String label, int fill, int textColor, boolean bold) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setAllCaps(false);
+        b.setTextColor(textColor);
+        if (bold) b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setBackground(rounded(fill, 12));
+        return b;
+    }
+
     void buildUi() {
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(BG);
@@ -123,19 +98,22 @@ public class MainActivity extends Activity {
 
         root.addView(text("Task Watch", 28, CYAN, true));
         status = text("Starting…", 15, MUTED, false);
-        status.setPadding(0, dp(6), 0, dp(24));
+        status.setPadding(0, dp(6), 0, dp(4));
         root.addView(status);
+        onWatch = text("", 15, FG, false);
+        onWatch.setPadding(0, 0, 0, dp(20));
+        root.addView(onWatch);
 
         root.addView(text("WATCHES NEARBY", 12, MUTED, true));
         watchList = new LinearLayout(this);
         watchList.setOrientation(LinearLayout.VERTICAL);
-        watchList.setPadding(0, dp(8), 0, dp(24));
+        watchList.setPadding(0, dp(8), 0, dp(20));
         root.addView(watchList);
 
         root.addView(text("ICON (OPTIONAL)", 12, MUTED, true));
         LinearLayout iconRow = new LinearLayout(this);
         iconRow.setOrientation(LinearLayout.HORIZONTAL);
-        iconRow.setPadding(0, dp(8), 0, dp(24));
+        iconRow.setPadding(0, dp(8), 0, dp(20));
         iconBtns = new ImageButton[ChoreIcons.IDS.length];
         for (int i = 0; i < iconBtns.length; i++) {
             ImageButton ib = new ImageButton(this);
@@ -161,42 +139,68 @@ public class MainActivity extends Activity {
         input.setTextSize(24);
         input.setSingleLine(true);
         input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
-        input.setImeOptions(EditorInfo.IME_ACTION_SEND);
+        input.setImeOptions(EditorInfo.IME_ACTION_DONE);
         input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(MAX_BYTES)});
         input.setBackground(rounded(PANEL, 12));
         input.setPadding(dp(16), dp(14), dp(16), dp(14));
         input.setOnEditorActionListener((v, actionId, e) -> {
-            if (actionId == EditorInfo.IME_ACTION_SEND) { sendTask(); return true; }
+            if (actionId == EditorInfo.IME_ACTION_DONE) { addToList(); return true; }
             return false;
         });
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
         lp.topMargin = dp(8);
         root.addView(input, lp);
 
-        send = new Button(this);
-        send.setText("Send to watch");
-        send.setTextSize(18);
-        send.setAllCaps(false);
-        send.setTextColor(Color.BLACK);
-        send.setTypeface(Typeface.DEFAULT_BOLD);
-        send.setBackground(rounded(CYAN, 12));
-        send.setOnClickListener(v -> sendTask());
-        LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(-1, dp(56));
-        sp.topMargin = dp(16);
-        root.addView(send, sp);
+        add = button("Add to list", CYAN, Color.BLACK, true);
+        add.setTextSize(18);
+        add.setOnClickListener(v -> addToList());
+        LinearLayout.LayoutParams ap = new LinearLayout.LayoutParams(-1, dp(56));
+        ap.topMargin = dp(16);
+        root.addView(add, ap);
 
-        clear = new Button(this);
-        clear.setText("Clear task");
-        clear.setAllCaps(false);
-        clear.setTextColor(FG);
-        clear.setBackground(rounded(PANEL, 12));
-        clear.setOnClickListener(v -> writeTask(new byte[0], "Cleared"));
-        LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(-1, dp(48));
-        cp.topMargin = dp(10);
-        root.addView(clear, cp);
+        LinearLayout row2 = new LinearLayout(this);
+        row2.setOrientation(LinearLayout.HORIZONTAL);
+        sendNow = button("Send now", PANEL, FG, false);
+        sendNow.setOnClickListener(v -> sendNow());
+        clear = button("Clear task", PANEL, FG, false);
+        clear.setOnClickListener(v -> WatchService.clearWatch());
+        LinearLayout.LayoutParams r1 = new LinearLayout.LayoutParams(0, dp(48), 1f);
+        LinearLayout.LayoutParams r2 = new LinearLayout.LayoutParams(0, dp(48), 1f);
+        r2.leftMargin = dp(10);
+        row2.addView(sendNow, r1);
+        row2.addView(clear, r2);
+        LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(-1, -2);
+        rp.topMargin = dp(10);
+        root.addView(row2, rp);
+
+        TextView upNext = text("UP NEXT", 12, MUTED, true);
+        upNext.setPadding(0, dp(28), 0, 0);
+        root.addView(upNext);
+        queueList = new LinearLayout(this);
+        queueList.setOrientation(LinearLayout.VERTICAL);
+        queueList.setPadding(0, dp(8), 0, dp(24));
+        root.addView(queueList);
+
+        TextView done = text("DONE", 12, MUTED, true);
+        root.addView(done);
+        doneList = new LinearLayout(this);
+        doneList.setOrientation(LinearLayout.VERTICAL);
+        doneList.setPadding(0, dp(8), 0, dp(8));
+        root.addView(doneList);
+        clearDone = button("Clear done list", PANEL, FG, false);
+        clearDone.setOnClickListener(v -> { WatchService.clearDoneLog(); refresh(); });
+        LinearLayout.LayoutParams cdp = new LinearLayout.LayoutParams(-1, dp(48));
+        cdp.bottomMargin = dp(20);
+        root.addView(clearDone, cdp);
+
+        TextView stop = text("Stop background connection", 13, MUTED, false);
+        stop.setGravity(Gravity.CENTER);
+        stop.setPadding(0, dp(12), 0, dp(12));
+        stop.setOnClickListener(v -> { WatchService.stop(); refresh(); });
+        root.addView(stop);
 
         setContentView(scroll);
-        refreshUi();
+        refresh();
     }
 
     // Tap an icon to pick it (fills the task text with its name); tap again to drop it.
@@ -224,221 +228,177 @@ public class MainActivity extends Activity {
         }
     }
 
-    void setStatus(String s) { ui.post(() -> status.setText(s)); }
-
-    void refreshUi() {
-        ui.post(() -> {
-            boolean ready = taskChar != null;
-            send.setEnabled(ready);
-            clear.setEnabled(ready);
-            send.setAlpha(ready ? 1f : 0.4f);
-            clear.setAlpha(ready ? 1f : 0.4f);
-            watchList.removeAllViews();
-            if (found.isEmpty()) {
-                watchList.addView(text(scanning ? "Looking for a watch…" : "No watch found", 15, MUTED, false));
-                return;
-            }
-            List<String> addrs = new ArrayList<>(found.keySet());
-            Collections.sort(addrs, (a, c) -> rssi.get(c) - rssi.get(a));
-            for (String a : addrs) {
-                boolean isConn = a.equals(connectedAddress) && taskChar != null;
-                Button btn = new Button(this);
-                btn.setAllCaps(false);
-                btn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-                btn.setTextSize(16);
-                btn.setTextColor(isConn ? Color.BLACK : FG);
-                btn.setBackground(rounded(isConn ? CYAN : PANEL, 12));
-                btn.setText(names.get(a) + (isConn ? "   ✓ connected" : "   tap to connect  ·  " + rssi.get(a) + " dBm"));
-                btn.setOnClickListener(v -> connect(a));
-                LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, dp(52));
-                p.bottomMargin = dp(8);
-                watchList.addView(btn, p);
-            }
-        });
-    }
-
-    // ---------- permissions + scanning ----------
-    String[] needed() {
-        if (Build.VERSION.SDK_INT >= 31)
-            return new String[]{Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT};
-        return new String[]{Manifest.permission.ACCESS_FINE_LOCATION};
-    }
-
-    boolean hasPerms() {
-        for (String p : needed())
-            if (checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) return false;
-        return true;
-    }
-
-    @Override
-    protected void onResume() {
-        super.onResume();
-        if (!hasPerms()) {
-            setStatus("Allow Bluetooth access to find the watch");
-            requestPermissions(needed(), REQ_PERM);
-        } else {
-            startScan();
-        }
-    }
-
-    @Override
-    public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
-        if (code != REQ_PERM) return;
-        if (hasPerms()) startScan();
-        else setStatus("Bluetooth permission is needed to find the watch");
-    }
-
-    @Override
-    protected void onPause() {
-        super.onPause();
-        stopScan();
-    }
-
-    @Override
-    protected void onDestroy() {
-        super.onDestroy();
-        if (gatt != null) { gatt.close(); gatt = null; }
-    }
-
-    final ScanCallback scanCb = new ScanCallback() {
-        @Override
-        public void onScanResult(int type, ScanResult r) {
-            ScanRecord rec = r.getScanRecord();
-            String name = rec != null && rec.getDeviceName() != null ? rec.getDeviceName() : null;
-            boolean hasSvc = false;
-            if (rec != null && rec.getServiceUuids() != null)
-                for (ParcelUuid u : rec.getServiceUuids()) if (SVC.equals(u.getUuid())) hasSvc = true;
-            if (!hasSvc && (name == null || !name.startsWith("ADD Watch"))) return;
-            String addr = r.getDevice().getAddress();
-            found.put(addr, r.getDevice());
-            rssi.put(addr, r.getRssi());
-            names.put(addr, name != null ? name : "ADD Watch");
-            if (!connecting && gatt == null && addr.equals(prefs.getString(PREF_LAST, ""))) connect(addr);
-            refreshUi();
-        }
-
-        @Override
-        public void onScanFailed(int code) { setStatus("Scan failed (" + code + ")"); }
-    };
-
-    void startScan() {
-        BluetoothManager bm = (BluetoothManager) getSystemService(Context.BLUETOOTH_SERVICE);
-        adapter = bm == null ? null : bm.getAdapter();
-        if (adapter == null || !adapter.isEnabled()) { setStatus("Turn Bluetooth on"); return; }
-        scanner = adapter.getBluetoothLeScanner();
-        if (scanner == null || scanning) return;
-        found.clear(); rssi.clear(); names.clear();
-        scanner.startScan(null, new ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(), scanCb);
-        scanning = true;
-        if (taskChar == null) setStatus("Looking for the watch…");
-        refreshUi();
-        // Exactly one watch in range after a moment: connect without asking.
-        ui.postDelayed(() -> {
-            if (gatt == null && !connecting && taskChar == null && found.size() == 1)
-                connect(found.keySet().iterator().next());
-        }, 2500);
-    }
-
-    void stopScan() {
-        if (scanner != null && scanning && hasPerms()) scanner.stopScan(scanCb);
-        scanning = false;
-    }
-
-    // ---------- connection ----------
-    void connect(String addr) {
-        BluetoothDevice d = found.get(addr);
-        if (d == null || connecting) return;
-        if (gatt != null) { gatt.close(); gatt = null; taskChar = null; }
-        connecting = true;
-        discoveryStarted = false;
-        connectedAddress = addr;
-        setStatus("Connecting to " + names.get(addr) + "…");
-        stopScan();
-        gatt = d.connectGatt(this, false, gattCb, BluetoothDevice.TRANSPORT_LE);
-    }
-
-    void startDiscovery(BluetoothGatt g) {
-        if (discoveryStarted) return;
-        discoveryStarted = true;
-        g.discoverServices();
-    }
-
-    final BluetoothGattCallback gattCb = new BluetoothGattCallback() {
-        @Override
-        public void onConnectionStateChange(BluetoothGatt g, int st, int newState) {
-            if (newState == BluetoothProfile.STATE_CONNECTED && st == BluetoothGatt.GATT_SUCCESS) {
-                g.requestMtu(64);                              // room for a 40-byte task in one write
-                ui.postDelayed(() -> startDiscovery(g), 1500); // fallback if onMtuChanged never fires
-            } else {
-                g.close();
-                gatt = null;
-                taskChar = null;
-                connecting = false;
-                connectedAddress = null;
-                setStatus(st == BluetoothGatt.GATT_SUCCESS ? "Watch disconnected" : "Could not connect (" + st + ")");
-                refreshUi();
-                ui.post(MainActivity.this::startScan);
-            }
-        }
-
-        @Override
-        public void onMtuChanged(BluetoothGatt g, int mtu, int st) { startDiscovery(g); }
-
-        @Override
-        public void onServicesDiscovered(BluetoothGatt g, int st) {
-            connecting = false;
-            BluetoothGattService svc = g.getService(SVC);
-            taskChar = svc == null ? null : svc.getCharacteristic(TASK);
-            if (taskChar == null) {
-                setStatus("That device has no task service");
-            } else {
-                prefs.edit().putString(PREF_LAST, connectedAddress).apply();
-                setStatus("Connected to " + names.get(connectedAddress));
-            }
-            refreshUi();
-        }
-
-        @Override
-        public void onCharacteristicWrite(BluetoothGatt g, BluetoothGattCharacteristic c, int st) {
-            setStatus(st == BluetoothGatt.GATT_SUCCESS ? pendingOk : "Send failed (" + st + ")");
-        }
-    };
-
-    // ---------- sending ----------
-    String pendingOk = "Sent";
-
-    void sendTask() {
+    /** Read the form. Returns null (and says why) if there is nothing valid to send. */
+    WatchService.Item readForm() {
         String t = input.getText().toString().trim();
-        if (t.isEmpty() && selectedIcon == 0) { setStatus("Pick an icon or type a task first"); return; }
-        byte[] tb = t.getBytes(StandardCharsets.UTF_8);
-        if (tb.length > MAX_BYTES) { setStatus("Too long: " + tb.length + " of " + MAX_BYTES + " bytes"); return; }
-        byte[] out = tb;
-        if (selectedIcon > 0) {              // watch format: [0x01, icon id] + UTF-8 text
-            out = new byte[tb.length + 2];
-            out[0] = 1;
-            out[1] = (byte) selectedIcon;
-            System.arraycopy(tb, 0, out, 2, tb.length);
-        }
-        writeTask(out, "Sent: " + (t.isEmpty() ? "icon" : t));
+        if (t.isEmpty() && selectedIcon == 0) { status.setText("Pick an icon or type a task first"); return null; }
+        int n = t.getBytes(StandardCharsets.UTF_8).length;
+        if (n > MAX_BYTES) { status.setText("Too long: " + n + " of " + MAX_BYTES + " bytes"); return null; }
+        return new WatchService.Item(selectedIcon, t);
+    }
+
+    void resetForm() {
         input.setText("");
         selectedIcon = 0;
         lastPrefill = "";
         markIcons();
     }
 
-    @SuppressWarnings("deprecation")
-    void writeTask(byte[] bytes, String okMessage) {
-        if (gatt == null || taskChar == null) { setStatus("Not connected to a watch"); return; }
-        pendingOk = okMessage;
-        boolean started;
-        if (Build.VERSION.SDK_INT >= 33) {
-            started = gatt.writeCharacteristic(taskChar, bytes, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
-                    == BluetoothGatt.GATT_SUCCESS;
+    void addToList() {
+        WatchService.Item it = readForm();
+        if (it == null) return;
+        WatchService.addTask(it.icon, it.text);
+        resetForm();
+    }
+
+    void sendNow() {
+        WatchService.Item it = readForm();
+        if (it == null) return;
+        WatchService.sendNow(it.icon, it.text);
+        resetForm();
+    }
+
+    void refresh() {
+        WatchService s = WatchService.inst;
+        boolean ready = s != null && s.ready;
+        status.setText(s == null ? "Background connection is off" : s.status);
+        if (s == null) onWatch.setText("");
+        else if (s.current != null) onWatch.setText("On the watch: " + s.current.label());
+        else onWatch.setText(ready ? (s.watchHasTask ? "The watch has a task" : "The watch has no task") : "");
+
+        for (Button b : new Button[]{sendNow, clear}) { b.setEnabled(ready); b.setAlpha(ready ? 1f : 0.4f); }
+        add.setEnabled(s != null);
+        add.setAlpha(s != null ? 1f : 0.4f);
+
+        watchList.removeAllViews();
+        if (s == null || s.found.isEmpty()) {
+            watchList.addView(text(s == null ? "Open the app to restart it" : "Looking for a watch…", 15, MUTED, false));
         } else {
-            taskChar.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
-            taskChar.setValue(bytes);
-            started = gatt.writeCharacteristic(taskChar);
+            List<Map.Entry<String, WatchService.Found>> es = new ArrayList<>(s.found.entrySet());
+            Collections.sort(es, (a, c) -> c.getValue().rssi - a.getValue().rssi);
+            for (Map.Entry<String, WatchService.Found> e : es) {
+                String addr = e.getKey();
+                boolean isConn = ready && addr.equals(s.connectedAddress);
+                Button btn = button(e.getValue().name + (isConn ? "   ✓ connected" : "   tap to connect  ·  " + e.getValue().rssi + " dBm"),
+                        isConn ? CYAN : PANEL, isConn ? Color.BLACK : FG, false);
+                btn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+                btn.setTextSize(16);
+                btn.setOnClickListener(v -> WatchService.connectTo(addr));
+                LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, dp(52));
+                p.bottomMargin = dp(8);
+                watchList.addView(btn, p);
+            }
         }
-        if (!started) setStatus("Send failed to start, try again");
+
+        queueList.removeAllViews();
+        List<WatchService.Item> q = WatchService.queueSnapshot();
+        if (q.isEmpty()) {
+            queueList.addView(text("The list is empty. Add tasks and they go to the watch one at a time as each is done.", 14, MUTED, false));
+        }
+        for (int i = 0; i < q.size(); i++) {
+            final int idx = i;
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setBackground(rounded(PANEL, 12));
+            row.setPadding(dp(14), 0, dp(4), 0);
+            WatchService.Item it = q.get(i);
+            TextView label = text((i + 1) + "   " + it.label(), 17, FG, false);
+            row.addView(label, new LinearLayout.LayoutParams(0, -2, 1f));
+            Button x = button("✕", PANEL, MUTED, false);
+            x.setBackground(null);
+            x.setOnClickListener(v -> { WatchService.removeQueued(idx); refresh(); });
+            row.addView(x, new LinearLayout.LayoutParams(dp(56), dp(52)));
+            LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, dp(52));
+            p.bottomMargin = dp(8);
+            queueList.addView(row, p);
+        }
+
+        doneList.removeAllViews();
+        List<WatchService.Done> ds = WatchService.doneSnapshot();
+        if (ds.isEmpty()) doneList.addView(text("Finished tasks show up here.", 14, MUTED, false));
+        SimpleDateFormat fmt = new SimpleDateFormat("EEE h:mm a", Locale.getDefault());
+        clearDone.setEnabled(!ds.isEmpty());
+        clearDone.setAlpha(ds.isEmpty() ? 0.4f : 1f);
+        for (int i = 0; i < ds.size(); i++) {
+            final int idx = i;
+            WatchService.Done d = ds.get(i);
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setBackground(rounded(PANEL, 12));
+            row.setPadding(dp(14), 0, dp(4), 0);
+            TextView check = text("✓", 17, CYAN, true);
+            check.setPadding(0, 0, dp(12), 0);
+            row.addView(check);
+            LinearLayout col = new LinearLayout(this);
+            col.setOrientation(LinearLayout.VERTICAL);
+            col.addView(text(d.item.label(), 16, FG, false));
+            col.addView(text(fmt.format(new java.util.Date(d.at)), 12, MUTED, false));
+            row.addView(col, new LinearLayout.LayoutParams(0, -2, 1f));
+            Button x = button("✕", PANEL, MUTED, false);
+            x.setBackground(null);
+            x.setOnClickListener(v -> { WatchService.removeDone(idx); refresh(); });
+            row.addView(x, new LinearLayout.LayoutParams(dp(56), dp(56)));
+            LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(-1, dp(60));
+            rp.bottomMargin = dp(8);
+            doneList.addView(row, rp);
+        }
+    }
+
+    // ---------- permissions + service ----------
+    String[] needed() {
+        List<String> n = new ArrayList<>();
+        if (Build.VERSION.SDK_INT >= 31) {
+            n.add(Manifest.permission.BLUETOOTH_SCAN);
+            n.add(Manifest.permission.BLUETOOTH_CONNECT);
+        } else {
+            n.add(Manifest.permission.ACCESS_FINE_LOCATION);
+        }
+        if (Build.VERSION.SDK_INT >= 33) n.add(Manifest.permission.POST_NOTIFICATIONS);
+        return n.toArray(new String[0]);
+    }
+
+    boolean hasBlePerms() {
+        for (String p : needed()) {
+            if (p.equals(Manifest.permission.POST_NOTIFICATIONS)) continue;   // helpful, not required
+            if (checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) return false;
+        }
+        return true;
+    }
+
+    boolean hasAllPerms() {
+        for (String p : needed()) if (checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) return false;
+        return true;
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        WatchService.onChanged = this::refresh;
+        if (!hasAllPerms()) {
+            status.setText("Allow Bluetooth and notifications");
+            requestPermissions(needed(), REQ_PERM);
+        } else {
+            startWatchService();
+        }
+        refresh();
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        WatchService.onChanged = null;
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
+        if (code != REQ_PERM) return;
+        if (hasBlePerms()) startWatchService();
+        else status.setText("Bluetooth permission is needed to find the watch");
+    }
+
+    void startWatchService() {
+        startForegroundService(new Intent(this, WatchService.class));
     }
 }

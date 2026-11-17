@@ -13,6 +13,9 @@
 // A task can carry a chore icon (id 1..ICON_COUNT, see toaster_icons.h). BLE write format:
 //   [0x01, icon_id] + UTF-8 text   (icon optional; text may be empty for an icon-only task)
 // Wi-Fi: POST /task?icon=N with the text as the body.
+// Time: the phone writes local wall-clock seconds (uint32 LE) to the time characteristic.
+// Status: [hasTask, doneCount] is readable and notifies on change; doneCount rises each time
+// the child marks a task done, so the phone can notify and send the next task.
 //
 // Input:
 //   * BOOT button on GPIO9 (active low)
@@ -101,10 +104,13 @@ Preferences prefs;
 String task;
 int taskIcon = 0;                // 0 = none, else 1..ICON_COUNT
 bool hasTask() { return task.length() > 0 || taskIcon > 0; }
+uint8_t doneCount = 0;          // rises on each completed task; persisted
+void publishStatus();
 
 // ---------- time ----------
 // Local wall-clock seconds, treated as UTC so gmtime_r gives local time.
-uint32_t nowEpoch() { return BUILD_EPOCH_LOCAL + millis() / 1000; }
+static uint32_t timeBase = BUILD_EPOCH_LOCAL;      // local seconds at millis() == 0; set by BLE time sync
+uint32_t nowEpoch() { return timeBase + millis() / 1000; }
 
 // ---------- input ----------
 static String lineBuf;
@@ -128,8 +134,8 @@ void setTask(const String& t, int icon = 0) {
 void handleLine() {
   lineBuf.trim();
   if (lineBuf.length() == 0) pressQueued = true;
-  else if (lineBuf == "n") setTask(DEFAULT_TASK);
-  else if (lineBuf.startsWith("t ")) setTask(lineBuf.substring(2).substring(0, 40));
+  else if (lineBuf == "n") { setTask(DEFAULT_TASK); publishStatus(); }
+  else if (lineBuf.startsWith("t ")) { setTask(lineBuf.substring(2).substring(0, 40)); publishStatus(); }
   lineBuf = "";
 }
 
@@ -367,10 +373,13 @@ void animNod() {
 // the text to loop() through a flag.
 #define SVC_UUID  "a4d70001-7a5c-4e3b-9c1f-0add7a5c0001"
 #define TASK_UUID "a4d70002-7a5c-4e3b-9c1f-0add7a5c0001"
+#define TIME_UUID "a4d70003-7a5c-4e3b-9c1f-0add7a5c0001"
+#define STATUS_UUID "a4d70004-7a5c-4e3b-9c1f-0add7a5c0001"
 static char pendingTask[48];
 static volatile int pendingIcon = 0;
 static volatile bool pendingFlag = false;
 NimBLECharacteristic* taskChar = nullptr;
+NimBLECharacteristic* statusChar = nullptr;
 
 class TaskWrite : public NimBLECharacteristicCallbacks {
   void onWrite(NimBLECharacteristic* c, NimBLEConnInfo& info) override {
@@ -386,6 +395,24 @@ class TaskWrite : public NimBLECharacteristicCallbacks {
   }
 };
 
+class TimeWrite : public NimBLECharacteristicCallbacks {
+  void onWrite(NimBLECharacteristic* c, NimBLEConnInfo& info) override {
+    std::string v = c->getValue();
+    if (v.size() < 4) return;
+    uint32_t epoch = (uint8_t)v[0] | (uint8_t)v[1] << 8 | (uint8_t)v[2] << 16 | (uint32_t)(uint8_t)v[3] << 24;
+    timeBase = epoch - millis() / 1000;
+  }
+};
+
+// Tell the phone whether a task is waiting and how many tasks have been completed.
+void publishStatus() {
+  if (!statusChar) return;
+  if (taskChar) taskChar->setValue(task.c_str());      // keep the readable task text in step too
+  uint8_t v[2] = {(uint8_t)(hasTask() ? 1 : 0), doneCount};
+  statusChar->setValue(v, 2);
+  statusChar->notify();
+}
+
 void bleBegin() {
   char name[24];
   snprintf(name, sizeof(name), "ADD Watch %04X", (unsigned)(ESP.getEfuseMac() >> 32) & 0xFFFF);
@@ -396,6 +423,10 @@ void bleBegin() {
       NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
   taskChar->setCallbacks(new TaskWrite());
   taskChar->setValue(task.c_str());
+  NimBLECharacteristic* timeChar = svc->createCharacteristic(TIME_UUID, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
+  timeChar->setCallbacks(new TimeWrite());
+  statusChar = svc->createCharacteristic(STATUS_UUID, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
+  publishStatus();
   svc->start();
   NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
   adv->setName(name);
@@ -493,6 +524,7 @@ void setup() {
   if (!prefs.isKey("init")) { prefs.putString("task", DEFAULT_TASK); prefs.putBool("init", true); }
   task = prefs.getString("task", "");
   taskIcon = prefs.getInt("icon", 0);
+  doneCount = prefs.getUChar("done", 0);
   Serial.printf("task = \"%s\"\n", task.c_str());
   enter(HOME);   // the stored task waits for a press, as when switched back on
   waving = hasTask() && prefs.getBool("new", false);   // unread task: keep waving after power-up
@@ -510,6 +542,7 @@ void loop() {
     pendingFlag = false;
     setTask(t, pendingIcon);
     if (taskChar) taskChar->setValue(task.c_str());
+    publishStatus();
     enter(HOME);
     waving = hasTask();                // hand waves until the task is opened
     waveStart = millis();
@@ -545,6 +578,9 @@ void loop() {
     case CONFIRM:
       if (press) {
         setTask("");
+        doneCount++;
+        prefs.putUChar("done", doneCount);
+        publishStatus();                   // one update carries both: no task, one more done
         animDone();
         flushInput();
         enter(HOME);

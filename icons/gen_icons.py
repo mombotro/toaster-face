@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""Chore icons -> 32x32 1-bit bitmaps for the watch, and matching images for the Android app.
+
+Put source icons in icons/source/<slug>.svg (or .png): dark artwork on a light or transparent
+background, as downloaded from The Noun Project. Run:  python3 icons/gen_icons.py
+
+A missing source file gets a simple placeholder, so the pipeline always works.
+Outputs (all regenerated, do not edit):
+  firmware/toaster_fw/toaster_icons.h   ICONS[n][128] PROGMEM, 32x32, MSB first, 1 = lit
+  android/.../res/drawable-nodpi/chore_<id>.png   the same bitmap, crisp 4x, cyan on transparent
+  android/.../ChoreIcons.java           ids, labels, drawable ids for the app
+  icons/preview.png                     contact sheet of what the watch will show
+"""
+import io, os, subprocess, sys
+from PIL import Image, ImageDraw
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SRC = os.path.join(ROOT, 'icons', 'source')
+FW = os.path.join(ROOT, 'firmware', 'toaster_fw', 'toaster_icons.h')
+APP = os.path.join(ROOT, 'android', 'app', 'src', 'main')
+PKG = os.path.join(APP, 'java', 'com', 'mombotro', 'taskwatch')
+RES = os.path.join(APP, 'res', 'drawable-nodpi')
+
+# id (1..255, 0 = no icon), file slug, text the app pre-fills (max 40 bytes)
+ICONS = [
+    (1, 'fold-laundry', 'Fold laundry'),
+    (2, 'clean-walls', 'Clean the walls'),
+    (3, 'sweeping', 'Sweep the floor'),
+    (4, 'pick-up-toys', 'Pick up toys'),
+]
+SIZE = 32          # watch bitmap size
+FIT = 30           # artwork is fitted into this box, leaving a 1px margin
+CYAN = (0x31, 0xD8, 0xFF, 255)
+
+
+def placeholder(slug):
+    """Recognisable-enough stand-ins, drawn at 128px, dark on white."""
+    im = Image.new('L', (128, 128), 255)
+    d = ImageDraw.Draw(im)
+    k = 0
+    if slug == 'fold-laundry':      # a shirt
+        d.polygon([(40, 20), (88, 20), (118, 48), (100, 64), (92, 56), (92, 108), (36, 108), (36, 56), (28, 64), (10, 48)], fill=0)
+        d.polygon([(52, 20), (76, 20), (64, 36)], fill=255)
+    elif slug == 'clean-walls':     # a sponge with bubbles
+        d.rounded_rectangle((20, 60, 100, 108), 8, fill=0)
+        d.rectangle((20, 84, 100, 90), fill=255)
+        for cx, cy, r in ((40, 36, 12), (68, 22, 8), (88, 44, 10)):
+            d.ellipse((cx - r, cy - r, cx + r, cy + r), outline=0, width=5)
+    elif slug == 'sweeping':        # a broom
+        d.line((96, 8, 52, 78), fill=0, width=10)
+        d.polygon([(30, 74), (74, 74), (88, 120), (14, 120)], fill=0)
+        for x in (36, 52, 68):
+            d.line((x, 92, x - 4, 120), fill=255, width=4)
+    elif slug == 'pick-up-toys':    # a toy block
+        d.rectangle((24, 40, 104, 104), fill=0)
+        d.rectangle((36, 52, 92, 92), outline=255, width=5)
+        d.ellipse((44, 20, 64, 40), fill=0)
+        d.ellipse((72, 20, 92, 40), fill=0)
+    return im
+
+
+def load(slug):
+    for ext in ('svg', 'png'):
+        p = os.path.join(SRC, slug + '.' + ext)
+        if os.path.exists(p):
+            if ext == 'svg':
+                png = subprocess.run(['rsvg-convert', '-w', '512', '-h', '512', '--keep-aspect-ratio',
+                                      '-b', 'white', p], check=True, capture_output=True).stdout
+                im = Image.open(io.BytesIO(png))
+            else:
+                im = Image.open(p)
+            im = im.convert('RGBA')
+            bg = Image.new('RGBA', im.size, (255, 255, 255, 255))
+            return Image.alpha_composite(bg, im).convert('L'), 'source'
+    return placeholder(slug), 'PLACEHOLDER'
+
+
+def to_bitmap(gray):
+    """Crop to the artwork, fit to FIT px keeping aspect, centre in 32x32, threshold. 1 = lit."""
+    ink = gray.point(lambda v: 255 if v < 160 else 0)
+    box = ink.getbbox() or (0, 0, gray.width, gray.height)
+    art = gray.crop(box)
+    w, h = art.size
+    s = FIT / max(w, h)
+    art = art.resize((max(1, round(w * s)), max(1, round(h * s))), Image.LANCZOS)
+    canvas = Image.new('L', (SIZE, SIZE), 255)
+    canvas.paste(art, ((SIZE - art.width) // 2, (SIZE - art.height) // 2))
+    return canvas.point(lambda v: 1 if v < 140 else 0)
+
+
+def pack(bm):
+    px = bm.load()
+    out = []
+    for y in range(SIZE):
+        for bx in range(SIZE // 8):
+            out.append(sum(px[bx * 8 + i, y] << (7 - i) for i in range(8)))
+    return out
+
+
+def main():
+    os.makedirs(RES, exist_ok=True)
+    os.makedirs(PKG, exist_ok=True)
+    bitmaps, notes = [], []
+    for (i, slug, label) in ICONS:
+        assert len(label.encode()) <= 40, label
+        gray, kind = load(slug)
+        bm = to_bitmap(gray)
+        bitmaps.append(bm)
+        notes.append((i, slug, kind))
+        rgba = Image.new('RGBA', (SIZE, SIZE), (0, 0, 0, 0))
+        rpx, bpx = rgba.load(), bm.load()
+        for y in range(SIZE):
+            for x in range(SIZE):
+                if bpx[x, y]:
+                    rpx[x, y] = CYAN
+        rgba.resize((SIZE * 4, SIZE * 4), Image.NEAREST).save(os.path.join(RES, 'chore_%d.png' % i))
+
+    h = ['// Generated by icons/gen_icons.py. Do not edit.',
+         '// ICONS[n-1] is icon id n: 32x32, 4 bytes per row, MSB first, 1 = lit. Draw with drawBitmap.',
+         '#pragma once', '#include <Arduino.h>', '',
+         '#define ICON_COUNT %d' % len(ICONS), '#define ICON_W 32', '#define ICON_H 32', '',
+         'static const uint8_t ICONS[ICON_COUNT][128] PROGMEM = {']
+    for (i, slug, label), bm in zip(ICONS, bitmaps):
+        b = pack(bm)
+        h.append('  { // id %d: %s' % (i, slug))
+        for r in range(0, 128, 16):
+            h.append('    ' + ', '.join('0x%02X' % v for v in b[r:r + 16]) + ',')
+        h.append('  },')
+    h.append('};')
+    open(FW, 'w').write('\n'.join(h) + '\n')
+
+    j = ['package com.mombotro.taskwatch;', '', '// Generated by icons/gen_icons.py. Do not edit.',
+         'final class ChoreIcons {',
+         '    static final int[] IDS = {%s};' % ', '.join(str(i) for i, _, _ in ICONS),
+         '    static final String[] LABELS = {%s};' % ', '.join('"%s"' % l for _, _, l in ICONS),
+         '    static final int[] DRAWABLES = {%s};' % ', '.join('R.drawable.chore_%d' % i for i, _, _ in ICONS),
+         '}']
+    open(os.path.join(PKG, 'ChoreIcons.java'), 'w').write('\n'.join(j) + '\n')
+
+    # preview sheet: what the OLED will show, 6x, lit pixels cyan on black
+    sc, pad = 6, 12
+    sheet = Image.new('RGB', (len(ICONS) * (SIZE * sc + pad) + pad, SIZE * sc + 2 * pad), (0, 0, 0))
+    for n, bm in enumerate(bitmaps):
+        big = Image.new('RGB', (SIZE, SIZE), (0, 0, 0))
+        bp, gp = bm.load(), big.load()
+        for y in range(SIZE):
+            for x in range(SIZE):
+                if bp[x, y]:
+                    gp[x, y] = CYAN[:3]
+        sheet.paste(big.resize((SIZE * sc, SIZE * sc), Image.NEAREST), (pad + n * (SIZE * sc + pad), pad))
+    sheet.save(os.path.join(ROOT, 'icons', 'preview.png'))
+
+    for (i, slug, kind) in notes:
+        print('id %d  %-14s %s' % (i, slug, kind))
+
+
+main()

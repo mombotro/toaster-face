@@ -33,6 +33,8 @@ import android.view.View;
 import android.view.inputmethod.EditorInfo;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.ImageButton;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -80,6 +82,9 @@ public class MainActivity extends Activity {
     LinearLayout watchList;
     EditText input;
     Button send, clear;
+    ImageButton[] iconBtns;
+    int selectedIcon = 0;          // 0 = none, else chore icon id
+    String lastPrefill = "";
 
     @Override
     protected void onCreate(Bundle b) {
@@ -127,6 +132,27 @@ public class MainActivity extends Activity {
         watchList.setPadding(0, dp(8), 0, dp(24));
         root.addView(watchList);
 
+        root.addView(text("ICON (OPTIONAL)", 12, MUTED, true));
+        LinearLayout iconRow = new LinearLayout(this);
+        iconRow.setOrientation(LinearLayout.HORIZONTAL);
+        iconRow.setPadding(0, dp(8), 0, dp(24));
+        iconBtns = new ImageButton[ChoreIcons.IDS.length];
+        for (int i = 0; i < iconBtns.length; i++) {
+            ImageButton ib = new ImageButton(this);
+            ib.setImageResource(ChoreIcons.DRAWABLES[i]);
+            ib.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            ib.setPadding(dp(8), dp(8), dp(8), dp(8));
+            ib.setContentDescription(ChoreIcons.LABELS[i]);
+            final int idx = i;
+            ib.setOnClickListener(v -> selectIcon(idx));
+            LinearLayout.LayoutParams ip = new LinearLayout.LayoutParams(0, dp(76), 1f);
+            if (i > 0) ip.leftMargin = dp(8);
+            iconRow.addView(ib, ip);
+            iconBtns[i] = ib;
+        }
+        root.addView(iconRow);
+        markIcons();
+
         root.addView(text("TASK", 12, MUTED, true));
         input = new EditText(this);
         input.setHint("Fold laundry");
@@ -171,6 +197,31 @@ public class MainActivity extends Activity {
 
         setContentView(scroll);
         refreshUi();
+    }
+
+    // Tap an icon to pick it (fills the task text with its name); tap again to drop it.
+    void selectIcon(int idx) {
+        int id = ChoreIcons.IDS[idx];
+        String label = ChoreIcons.LABELS[idx];
+        String cur = input.getText().toString();
+        if (selectedIcon == id) {
+            selectedIcon = 0;
+            if (cur.equals(label)) input.setText("");
+        } else {
+            selectedIcon = id;
+            if (cur.isEmpty() || cur.equals(lastPrefill)) { input.setText(label); input.setSelection(label.length()); }
+            lastPrefill = label;
+        }
+        markIcons();
+    }
+
+    void markIcons() {
+        for (int i = 0; i < iconBtns.length; i++) {
+            GradientDrawable g = rounded(PANEL, 12);
+            if (ChoreIcons.IDS[i] == selectedIcon) g.setStroke(dp(3), CYAN);
+            iconBtns[i].setBackground(g);
+            iconBtns[i].setAlpha(selectedIcon == 0 || ChoreIcons.IDS[i] == selectedIcon ? 1f : 0.45f);
+        }
     }
 
     void setStatus(String s) { ui.post(() -> status.setText(s)); }
@@ -358,11 +409,21 @@ public class MainActivity extends Activity {
 
     void sendTask() {
         String t = input.getText().toString().trim();
-        if (t.isEmpty()) { setStatus("Type a task first"); return; }
-        byte[] bytes = t.getBytes(StandardCharsets.UTF_8);
-        if (bytes.length > MAX_BYTES) { setStatus("Too long: " + bytes.length + " of " + MAX_BYTES + " bytes"); return; }
-        writeTask(bytes, "Sent: " + t);
+        if (t.isEmpty() && selectedIcon == 0) { setStatus("Pick an icon or type a task first"); return; }
+        byte[] tb = t.getBytes(StandardCharsets.UTF_8);
+        if (tb.length > MAX_BYTES) { setStatus("Too long: " + tb.length + " of " + MAX_BYTES + " bytes"); return; }
+        byte[] out = tb;
+        if (selectedIcon > 0) {              // watch format: [0x01, icon id] + UTF-8 text
+            out = new byte[tb.length + 2];
+            out[0] = 1;
+            out[1] = (byte) selectedIcon;
+            System.arraycopy(tb, 0, out, 2, tb.length);
+        }
+        writeTask(out, "Sent: " + (t.isEmpty() ? "icon" : t));
         input.setText("");
+        selectedIcon = 0;
+        lastPrefill = "";
+        markIcons();
     }
 
     @SuppressWarnings("deprecation")

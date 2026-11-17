@@ -10,6 +10,9 @@
 //
 // New task: a phone writes one short text over BLE, or POSTs it over Wi-Fi (see those sections).
 // It replaces the stored task. The waving hand shows on the home screen until the task is opened.
+// A task can carry a chore icon (id 1..ICON_COUNT, see toaster_icons.h). BLE write format:
+//   [0x01, icon_id] + UTF-8 text   (icon optional; text may be empty for an icon-only task)
+// Wi-Fi: POST /task?icon=N with the text as the body.
 //
 // Input:
 //   * BOOT button on GPIO9 (active low)
@@ -29,6 +32,7 @@
 #include <ESPmDNS.h>
 #endif
 #include "toaster_faces30.h"
+#include "toaster_icons.h"
 #include "wave_hands.h"
 
 #ifndef BUILD_EPOCH_LOCAL
@@ -57,6 +61,7 @@
   #define TAIL_LEFT 1
   #define NOD_STEP 1
   #define CONFIRM_FULLBOX 1            // "Done?" gets the whole window so it can be size 2
+  #define ICON_ONLY 1                  // task box shows just the icon when there is one
   #define WV_SCALE 2                   // hand from the 8x8 frames at 2x (16x16), face nudged left to make room
   #define WV_X1 54
   #define WV_X2 53                     // half a cell (1px at 2x) left of frame 1, so the wrist stays put
@@ -80,6 +85,7 @@
   #define TAIL_LEFT 0
   #define NOD_STEP 2
   #define CONFIRM_FULLBOX 0
+  #define ICON_ONLY 0                  // icon left, text right
   #define WV_SCALE 4                   // wave_hands.h placement: wrist at (112,48), frames 94 / 92, y 16
   #define WV_X1 WAVE_F1_X
   #define WV_X2 WAVE_F2_X
@@ -93,6 +99,8 @@ enum State { HOME, TASK, CONFIRM };
 Adafruit_SSD1306 oled(128, 64, &Wire, -1);
 Preferences prefs;
 String task;
+int taskIcon = 0;                // 0 = none, else 1..ICON_COUNT
+bool hasTask() { return task.length() > 0 || taskIcon > 0; }
 
 // ---------- time ----------
 // Local wall-clock seconds, treated as UTC so gmtime_r gives local time.
@@ -108,7 +116,10 @@ void flushInput() {
   pressQueued = false;
 }
 
-void setTask(const String& t) {
+void setTask(const String& t, int icon = 0) {
+  if (icon < 0 || icon > ICON_COUNT) icon = 0;
+  taskIcon = icon;
+  prefs.putInt("icon", taskIcon);
   task = t;
   prefs.putString("task", task);
   Serial.printf("task = \"%s\"\n", task.c_str());
@@ -177,7 +188,7 @@ void drawDateTime() {
 }
 
 // Word-wrap into at most maxLines lines of cols chars. Returns line count, or -1 if it does not fit.
-int wrapText(const String& s, int cols, char out[][24], int maxLines) {
+int wrapText(const String& s, int cols, char out[][24], int maxLines, bool allowSplit) {
   int n = 0, len = 0;
   char cur[24] = "";
   int i = 0;
@@ -197,7 +208,8 @@ int wrapText(const String& s, int cols, char out[][24], int maxLines) {
       } else if (len) {
         if (n >= maxLines) return -1;
         strcpy(out[n++], cur); len = 0; cur[0] = 0;
-      } else {  // single word longer than a line: hard split
+      } else {  // single word longer than a line: split it only as a last resort (smallest size)
+        if (!allowSplit) return -1;
         for (int k = 0; k < cols; k++) cur[k] = word[k];
         cur[cols] = 0; len = cols;
         word = word.substring(cols);
@@ -216,7 +228,7 @@ void drawBoxText(const String& text, int bx, int by, int bw, int bh) {
     int cols = (bw - 8) / (6 * size);
     int maxLines = min(6, (bh - 8) / (8 * size));
     if (cols < 1 || maxLines < 1) continue;
-    int n = wrapText(text, cols, lines, maxLines);
+    int n = wrapText(text, cols, lines, maxLines, size == 1);
     if (n < 0) continue;
     oled.setTextSize(size);
     oled.setTextColor(SSD1306_WHITE);
@@ -231,7 +243,7 @@ void drawBoxText(const String& text, int bx, int by, int bw, int bh) {
 
 // Dialogue box growing out of the speaker face, anchored bottom-left. p = 1..4 (4 = full, with text).
 // tail: draw the speech tail pointing at the face. full: use the whole viewport (no tail, no face).
-void drawBox(int p, const String& text, bool tail = true, bool full = false) {
+void drawBox(int p, const String& text, bool tail = true, bool full = false, int icon = 0) {
   int bx = full ? 0 : BOX_X, by = full ? 0 : BOX_Y, bw = full ? VIEW_W : BOX_W, bh = full ? VIEW_H : BOX_H;
   int w = max(16, bw * p / 4), h = max(8, bh * p / 4);
   int x = bx, y = by + bh - h;
@@ -249,6 +261,13 @@ void drawBox(int p, const String& text, bool tail = true, bool full = false) {
     oled.drawLine(VIEW_X + bx + 10, row, VIEW_X + bx + 15, row + 3, SSD1306_WHITE);
     oled.drawLine(VIEW_X + bx + 15, row + 3, VIEW_X + bx + 20, row, SSD1306_WHITE);
 #endif
+  }
+  if (icon > 0) {
+    bool textToo = !ICON_ONLY && text.length() > 0;
+    int ix = textToo ? bx + 8 : bx + (bw - ICON_W) / 2, iy = by + (bh - ICON_H) / 2;
+    oled.drawBitmap(VIEW_X + ix, VIEW_Y + iy, ICONS[icon - 1], ICON_W, ICON_H, SSD1306_WHITE);
+    if (textToo) drawBoxText(text, bx + 44, by, bw - 48, bh);
+    return;
   }
   drawBoxText(text, bx, by, bw, bh);
 }
@@ -295,7 +314,7 @@ void showHome(Eyes e, int nodY = 0, int waveFrame = -1) {
 
 void showTask(Eyes e, const String& text) {
   oled.clearDisplay();
-  drawBox(4, text);
+  drawBox(4, text, true, false, taskIcon);
   drawFace(e, M_SMILE, 1, SPK_OX, SPK_OY);
   oled.display();
 }
@@ -324,7 +343,7 @@ void animTaskIn() {
     int i = min(n, max(0, f - 1));      // shrink step: starts on frame 2
     int p = min(4, max(0, f - 2));      // box size 0..4: starts on frame 3
     oled.clearDisplay();
-    if (p > 0) drawBox(p, task);
+    if (p > 0) drawBox(p, task, true, false, taskIcon);
     drawFaceStep(E_OPEN, talk[f], i, n);
     oled.display();
     delay(110);
@@ -349,15 +368,20 @@ void animNod() {
 #define SVC_UUID  "a4d70001-7a5c-4e3b-9c1f-0add7a5c0001"
 #define TASK_UUID "a4d70002-7a5c-4e3b-9c1f-0add7a5c0001"
 static char pendingTask[48];
+static volatile int pendingIcon = 0;
 static volatile bool pendingFlag = false;
 NimBLECharacteristic* taskChar = nullptr;
 
 class TaskWrite : public NimBLECharacteristicCallbacks {
   void onWrite(NimBLECharacteristic* c, NimBLEConnInfo& info) override {
     std::string v = c->getValue();
-    size_t n = v.size() > 40 ? 40 : v.size();
-    memcpy(pendingTask, v.data(), n);
+    size_t off = 0;
+    int icon = 0;
+    if (v.size() >= 2 && v[0] == 0x01) { icon = (uint8_t)v[1]; off = 2; }   // optional [0x01, icon id] prefix
+    size_t n = v.size() - off > 40 ? 40 : v.size() - off;
+    memcpy(pendingTask, v.data() + off, n);
     pendingTask[n] = 0;
+    pendingIcon = icon;
     pendingFlag = true;
   }
 };
@@ -406,6 +430,7 @@ void wifiBegin() {
     String t = http.hasArg("plain") ? http.arg("plain") : http.arg("t");
     t = t.substring(0, 40);
     memcpy(pendingTask, t.c_str(), t.length() + 1);
+    pendingIcon = http.arg("icon").toInt();
     pendingFlag = true;
     http.send(200, "text/plain", "ok");
   });
@@ -467,9 +492,10 @@ void setup() {
   prefs.begin("watch", false);
   if (!prefs.isKey("init")) { prefs.putString("task", DEFAULT_TASK); prefs.putBool("init", true); }
   task = prefs.getString("task", "");
+  taskIcon = prefs.getInt("icon", 0);
   Serial.printf("task = \"%s\"\n", task.c_str());
   enter(HOME);   // the stored task waits for a press, as when switched back on
-  waving = task.length() > 0 && prefs.getBool("new", false);   // unread task: keep waving after power-up
+  waving = hasTask() && prefs.getBool("new", false);   // unread task: keep waving after power-up
   waveStart = millis();
   bleBegin();
   wifiBegin();
@@ -482,10 +508,10 @@ void loop() {
     String t = String(pendingTask);
     t.trim();
     pendingFlag = false;
-    setTask(t);
+    setTask(t, pendingIcon);
     if (taskChar) taskChar->setValue(task.c_str());
     enter(HOME);
-    waving = t.length() > 0;                // hand waves until the task is opened
+    waving = hasTask();                // hand waves until the task is opened
     waveStart = millis();
     prefs.putBool("new", waving);
   }
@@ -501,7 +527,7 @@ void loop() {
         showHome(e, 0, wf); lastEyes = e; lastMinute = minute; lastWave = wf;
       }
       if (press) {
-        if (task.length()) {
+        if (hasTask()) {
           waving = false;
           prefs.putBool("new", false);
           animTaskIn(); flushInput(); enter(TASK);

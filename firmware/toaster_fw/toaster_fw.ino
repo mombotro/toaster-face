@@ -1,13 +1,17 @@
 // ADD Task Watch - Phase 1 bench prototype (see add-task-watch-requirements.pdf).
-// ESP32-C3, SSD1306 128x64 I2C @0x3C (SDA=5, SCL=6).
+// ESP32-C3, SSD1306 I2C @0x3C (SDA=5, SCL=6).
+//
+// Two screen profiles (flash.sh picks one):
+//   default      128x64 OLED: date/time on top, face below.
+//   PROFILE_SMALL  0.42" OLED, a 72x40 window at (28,24) of the 128x64 buffer. No date/time.
 //
 // Flow:  home --press--> task --press--> "Done?" --press--> done --> home (no task)
 //        home with no task --press--> smile and nod
 //
-// Input (no button wired yet):
-//   * BOOT button on GPIO9 (active low), if your board has one
+// Input:
+//   * BOOT button on GPIO9 (active low)
 //   * serial monitor 115200: Enter = press, "n" = re-arm "Fold laundry", "t <text>" = set task
-// Time: flash-time clock (BUILD_EPOCH_LOCAL, set by flash.sh). Swap nowEpoch() for the DS3231.
+// Time (default profile): flash-time clock (BUILD_EPOCH_LOCAL, set by flash.sh). Swap nowEpoch() for the DS3231.
 #include <Wire.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
@@ -19,18 +23,51 @@
 #define BUILD_EPOCH_LOCAL 0UL
 #endif
 #define BUTTON_PIN 9          // -1 to disable
-#define SPEAKER_SCALE 1       // final scale of the shrunken face (1 or 2)
 #define DEFAULT_TASK "Fold laundry"
 #define CONFIRM_TIMEOUT_MS 8000
 
-#define SCR_W 128
-#define SCR_H 64
-#define BOX_W SCR_W
-#define BOX_H (SCR_H - 16 * SPEAKER_SCALE - 4)
+// ---- screen profile. All X/Y below are relative to the visible viewport. ----
+#ifdef PROFILE_SMALL
+  #define VIEW_X 28
+  #define VIEW_Y 24
+  #define VIEW_W 72
+  #define VIEW_H 40
+  #define SHOW_DATE 0
+  #define HOME_SCALE 3                 // face at 3x: its content (x15-56, y4-37) fits the window
+  #define HOME_OX (-12)
+  #define HOME_OY (-8)
+  #define SPK_OX (-9)                  // shrunken 1x face, content hugging bottom-left
+  #define SPK_OY (VIEW_H - 16)
+  #define BOX_X 16                     // dialogue box right of the face, tail pointing left
+  #define BOX_Y 0
+  #define BOX_W (VIEW_W - 16)
+  #define BOX_H VIEW_H
+  #define TAIL_LEFT 1
+  #define NOD_STEP 1
+  #define CONFIRM_FULLBOX 1            // "Done?" gets the whole window so it can be size 2
+#else
+  #define VIEW_X 0
+  #define VIEW_Y 0
+  #define VIEW_W 128
+  #define VIEW_H 64
+  #define SHOW_DATE 1
+  #define HOME_SCALE 4
+  #define HOME_OX 0
+  #define HOME_OY 0
+  #define SPK_OX 0
+  #define SPK_OY (VIEW_H - 16)
+  #define BOX_X 0
+  #define BOX_Y 0
+  #define BOX_W VIEW_W
+  #define BOX_H (VIEW_H - 16 - 4)
+  #define TAIL_LEFT 0
+  #define NOD_STEP 2
+  #define CONFIRM_FULLBOX 0
+#endif
 
 enum State { HOME, TASK, CONFIRM };
 
-Adafruit_SSD1306 oled(SCR_W, SCR_H, &Wire, -1);
+Adafruit_SSD1306 oled(128, 64, &Wire, -1);
 Preferences prefs;
 String task;
 
@@ -84,7 +121,7 @@ bool pressed() {
   return p;
 }
 
-// ---------- drawing ----------
+// ---------- drawing (x/y relative to the viewport) ----------
 void drawFace(Eyes e, Mouth m, int scale, int ox, int oy) {
   for (int y = 0; y < 16; y++) {
     uint32_t row = pgm_read_dword(&FACES[e][m][y]);
@@ -93,7 +130,7 @@ void drawFace(Eyes e, Mouth m, int scale, int ox, int oy) {
       if (!(row >> (31 - x) & 1)) { x++; continue; }
       int run = 1;
       while (x + run < 32 && (row >> (31 - x - run) & 1)) run++;
-      oled.fillRect(ox + x * scale, oy + y * scale, run * scale, scale, SSD1306_WHITE);
+      oled.fillRect(VIEW_X + ox + x * scale, VIEW_Y + oy + y * scale, run * scale, scale, SSD1306_WHITE);
       x += run;
     }
   }
@@ -112,7 +149,7 @@ void drawDateTime() {
            DOW[tm.tm_wday], MON[tm.tm_mon], tm.tm_mday);
   oled.setTextSize(1);
   oled.setTextColor(SSD1306_WHITE);
-  oled.setCursor((SCR_W - (int)strlen(buf) * 6) / 2, 4);
+  oled.setCursor(VIEW_X + (VIEW_W - (int)strlen(buf) * 6) / 2, VIEW_Y + 4);
   oled.print(buf);
 }
 
@@ -148,21 +185,21 @@ int wrapText(const String& s, int cols, char out[][24], int maxLines) {
   return n;
 }
 
-// Text centred in the dialogue box, biggest size that fits. Size 3 only for very short text ("Done?").
-void drawBoxText(const String& text, int boxH) {
+// Text centred in a box (bx,by,bw,bh), biggest size that fits. Size 3 only for very short text.
+void drawBoxText(const String& text, int bx, int by, int bw, int bh) {
   char lines[6][24];
   for (int size = 3; size >= 1; size--) {
     if (size == 3 && text.length() > 6) continue;
-    int cols = (BOX_W - 12) / (6 * size);
-    int maxLines = min(6, (boxH - 8) / (8 * size));
-    if (maxLines < 1) continue;
+    int cols = (bw - 8) / (6 * size);
+    int maxLines = min(6, (bh - 8) / (8 * size));
+    if (cols < 1 || maxLines < 1) continue;
     int n = wrapText(text, cols, lines, maxLines);
     if (n < 0) continue;
     oled.setTextSize(size);
     oled.setTextColor(SSD1306_WHITE);
-    int lh = 8 * size, top = (boxH - n * lh) / 2;
+    int lh = 8 * size, top = (bh - n * lh) / 2;
     for (int i = 0; i < n; i++) {
-      oled.setCursor((BOX_W - (int)strlen(lines[i]) * 6 * size) / 2, top + i * lh);
+      oled.setCursor(VIEW_X + bx + (bw - (int)strlen(lines[i]) * 6 * size) / 2, VIEW_Y + by + top + i * lh);
       oled.print(lines[i]);
     }
     return;
@@ -170,15 +207,26 @@ void drawBoxText(const String& text, int boxH) {
 }
 
 // Dialogue box growing out of the speaker face, anchored bottom-left. p = 1..4 (4 = full, with text).
-void drawBox(int p, const String& text) {
-  int w = max(16, BOX_W * p / 4), h = max(8, BOX_H * p / 4);
-  int y = BOX_H - h;
-  oled.drawRoundRect(0, y, w, h, min(6, h / 2), SSD1306_WHITE);
+// tail: draw the speech tail pointing at the face. full: use the whole viewport (no tail, no face).
+void drawBox(int p, const String& text, bool tail = true, bool full = false) {
+  int bx = full ? 0 : BOX_X, by = full ? 0 : BOX_Y, bw = full ? VIEW_W : BOX_W, bh = full ? VIEW_H : BOX_H;
+  int w = max(16, bw * p / 4), h = max(8, bh * p / 4);
+  int x = bx, y = by + bh - h;
+  oled.drawRoundRect(VIEW_X + x, VIEW_Y + y, w, h, min(6, h / 2), SSD1306_WHITE);
   if (p < 4) return;
-  oled.drawFastHLine(11, BOX_H, 8, SSD1306_BLACK);               // gap for the tail
-  oled.drawLine(10, BOX_H, 15, BOX_H + 3, SSD1306_WHITE);
-  oled.drawLine(15, BOX_H + 3, 20, BOX_H, SSD1306_WHITE);
-  drawBoxText(text, BOX_H);
+  if (tail && !full) {
+#if TAIL_LEFT
+    int ty = by + bh - 12;                                       // tail on the left edge, near the bottom
+    oled.drawFastVLine(VIEW_X + bx, VIEW_Y + ty - 3, 7, SSD1306_BLACK);
+    oled.drawLine(VIEW_X + bx, VIEW_Y + ty - 3, VIEW_X + bx - 3, VIEW_Y + ty, SSD1306_WHITE);
+    oled.drawLine(VIEW_X + bx - 3, VIEW_Y + ty, VIEW_X + bx, VIEW_Y + ty + 3, SSD1306_WHITE);
+#else
+    oled.drawFastHLine(VIEW_X + bx + 11, VIEW_Y + by + bh, 8, SSD1306_BLACK);   // gap for the tail
+    oled.drawLine(VIEW_X + bx + 10, VIEW_Y + by + bh, VIEW_X + bx + 15, VIEW_Y + by + bh + 3, SSD1306_WHITE);
+    oled.drawLine(VIEW_X + bx + 15, VIEW_Y + by + bh + 3, VIEW_X + bx + 20, VIEW_Y + by + bh, SSD1306_WHITE);
+#endif
+  }
+  drawBoxText(text, bx, by, bw, bh);
 }
 
 // ---------- idle behaviour: blink + occasional look ----------
@@ -201,46 +249,52 @@ struct Idle {
 // ---------- scenes ----------
 void showHome(Eyes e, int nodY = 0) {
   oled.clearDisplay();
+#if SHOW_DATE
   drawDateTime();
-  drawFace(e, M_SMILE, 4, 0, nodY);
+#endif
+  drawFace(e, M_SMILE, HOME_SCALE, HOME_OX, HOME_OY + nodY);
   oled.display();
 }
 
 void showTask(Eyes e, const String& text) {
   oled.clearDisplay();
   drawBox(4, text);
-  drawFace(e, M_SMILE, SPEAKER_SCALE, 0, SCR_H - 16 * SPEAKER_SCALE);
+  drawFace(e, M_SMILE, 1, SPK_OX, SPK_OY);
   oled.display();
 }
 
-void showFull(Eyes e, Mouth m, int scale) {  // face anchored bottom-left at any scale
+// Face at step i of n between home (big) and speaker (1x, bottom-left). i=0 home, i=n speaker.
+void showFaceStep(Eyes e, Mouth m, int i, int n) {
+  int s = HOME_SCALE - (HOME_SCALE - 1) * i / n;
+  int ox = HOME_OX + (SPK_OX - HOME_OX) * i / n;
+  int oy = HOME_OY + (SPK_OY - HOME_OY) * i / n;
   oled.clearDisplay();
-  drawFace(e, m, scale, 0, SCR_H - 16 * scale);
+  drawFace(e, m, s, ox, oy);
   oled.display();
 }
 
 // ---------- animations (blocking; input is dropped while they run) ----------
 void animTaskIn() {
   const Mouth talk[] = {M_FLAT, M_WIDE_TALK, M_SMALL_O, M_BIG_O, M_WIDE_TALK};
-  for (Mouth m : talk) { showFull(E_OPEN, m, 4); delay(170); }
-  for (int s = 3; s >= SPEAKER_SCALE; s--) { showFull(E_OPEN, M_SMILE, s); delay(90); }
+  for (Mouth m : talk) { showFaceStep(E_OPEN, m, 0, HOME_SCALE - 1); delay(170); }
+  for (int i = 1; i <= HOME_SCALE - 1; i++) { showFaceStep(E_OPEN, M_SMILE, i, HOME_SCALE - 1); delay(90); }
   for (int p = 1; p <= 4; p++) {
     oled.clearDisplay();
     drawBox(p, task);
-    drawFace(E_OPEN, M_SMILE, SPEAKER_SCALE, 0, SCR_H - 16 * SPEAKER_SCALE);
+    drawFace(E_OPEN, M_SMILE, 1, SPK_OX, SPK_OY);
     oled.display();
     delay(80);
   }
 }
 
 void animDone() {
-  for (int s = SPEAKER_SCALE; s <= 4; s++) { showFull(E_HAPPY, M_SMILE, s); delay(90); }
+  for (int i = HOME_SCALE - 1; i >= 0; i--) { showFaceStep(E_HAPPY, M_SMILE, i, HOME_SCALE - 1); delay(90); }
   delay(1200);
 }
 
 void animNod() {
-  const int bob[] = {2, 4, 2, 0, 2, 4, 2, 0};
-  for (int d : bob) { showHome(E_OPEN, d); delay(110); }
+  const int bob[] = {1, 2, 1, 0, 1, 2, 1, 0};
+  for (int d : bob) { showHome(E_OPEN, d * NOD_STEP); delay(110); }
 }
 
 // ---------- state machine ----------
@@ -255,8 +309,8 @@ void enter(State s) {
   lastMinute = 0xFFFFFFFF;
   if (s == CONFIRM) {
     oled.clearDisplay();
-    drawBox(4, "Done?");
-    drawFace(E_OPEN, M_SMILE, SPEAKER_SCALE, 0, SCR_H - 16 * SPEAKER_SCALE);
+    drawBox(4, "Done?", true, CONFIRM_FULLBOX);
+    if (!CONFIRM_FULLBOX) drawFace(E_OPEN, M_SMILE, 1, SPK_OX, SPK_OY);
     oled.display();
     confirmAt = millis();
   }
@@ -284,7 +338,7 @@ void loop() {
     case HOME: {
       Eyes e = idle.eyes(true);
       uint32_t minute = nowEpoch() / 60;
-      if (e != lastEyes || minute != lastMinute) { showHome(e); lastEyes = e; lastMinute = minute; }
+      if (e != lastEyes || (SHOW_DATE && minute != lastMinute)) { showHome(e); lastEyes = e; lastMinute = minute; }
       if (press) {
         if (task.length()) { animTaskIn(); flushInput(); enter(TASK); }
         else { animNod(); flushInput(); enter(HOME); }

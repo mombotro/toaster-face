@@ -1,3 +1,8 @@
 toaster-face
 .DS_Store
 firmware/toaster_fw/secrets.h
+
+android/local.properties
+android/.gradle/
+android/build/
+android/app/build/

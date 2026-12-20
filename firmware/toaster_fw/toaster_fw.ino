@@ -1,5 +1,8 @@
 // ADD Task Watch - Phase 1 bench prototype (see add-task-watch-requirements.pdf).
-// ESP32-C3, SSD1306 I2C @0x3C (SDA=5, SCL=6).
+// ESP32-C3. Display, picked at build time:
+//   default            SSD1306 I2C @0x3C on SDA=5/SCL=6
+//   -DDISPLAY_SH1106   1.3" SH1106 I2C @0x3C on SDA=0/SCL=1 (flash.sh --sh1106, untested)
+//   -DDISPLAY_ST7735   1.44" ST7735 128x128 SPI: SCK=3 MOSI=4 DC=0 RST=5 CS=2 (flash.sh --st7735)
 //
 // Two screen profiles (flash.sh picks one):
 //   default      128x64 OLED: date/time on top, face below.
@@ -12,7 +15,7 @@
 // It replaces the stored task. The waving hand shows on the home screen until the task is opened.
 // A task can carry a chore icon (id 1..ICON_COUNT, see toaster_icons.h). BLE write format:
 //   [0x01, icon_id] + UTF-8 text   (icon optional; text may be empty for an icon-only task)
-// Wi-Fi: POST /task?icon=N with the text as the body.
+// Wi-Fi (off by default, -DENABLE_WIFI=1): POST /task?icon=N with the text as the body.
 // Time: the phone writes local wall-clock seconds (uint32 LE) to the time characteristic.
 // Status: [hasTask, doneCount] is readable and notifies on change; doneCount rises each time
 // the child marks a task done, so the phone can notify and send the next task.
@@ -23,11 +26,42 @@
 // Time (default profile): flash-time clock (BUILD_EPOCH_LOCAL, set by flash.sh). Swap nowEpoch() for the DS3231.
 #include <Wire.h>
 #include <Adafruit_GFX.h>
+#if defined(DISPLAY_ST7735)
+// ESP32-C3 dev board with a built-in 1.44" ST7735 128x128 colour TFT (SPI).
+// The firmware still draws its 128x64 monochrome frames into an off-screen canvas;
+// display() pushes that canvas to the middle of the panel.
+#include <SPI.h>
+#include <Adafruit_ST7735.h>
+#define SSD1306_WHITE 1
+#define SSD1306_BLACK 0
+#define TFT_SCK 3
+#define TFT_MOSI 4
+#define TFT_DC 0
+#define TFT_RST 5
+#define TFT_CS 2
+#define TFT_Y0 32                    // (128 - 64) / 2
+#define TFT_FG ST77XX_WHITE
+#define TFT_BG ST77XX_BLACK
+#elif defined(DISPLAY_SH1106)
+// ESP32-C3 Super Mini + 1.3" SH1106 128x64 (requirements doc): I2C SDA=GPIO0, SCL=GPIO1.
+#include <Adafruit_SH110X.h>
+#define SSD1306_WHITE SH110X_WHITE
+#define SSD1306_BLACK SH110X_BLACK
+#define I2C_SDA 0
+#define I2C_SCL 1
+#else
+// Bench boards with a built-in SSD1306: I2C SDA=GPIO5, SCL=GPIO6.
 #include <Adafruit_SSD1306.h>
+#define I2C_SDA 5
+#define I2C_SCL 6
+#endif
 #include <Preferences.h>
 #include <time.h>
 #include <NimBLEDevice.h>
-#if __has_include("secrets.h")
+#ifndef ENABLE_WIFI
+#define ENABLE_WIFI 0              // Wi-Fi sync is off for now; build with -DENABLE_WIFI=1 to turn it on
+#endif
+#if ENABLE_WIFI && __has_include("secrets.h")
 #include "secrets.h"        // WIFI_SSID, WIFI_PASS (gitignored)
 #define HAVE_WIFI 1
 #include <WiFi.h>
@@ -43,7 +77,8 @@
 #endif
 #define BUTTON_PIN 9          // -1 to disable
 #define DEFAULT_TASK "Fold laundry"
-#define CONFIRM_TIMEOUT_MS 8000
+#define TASK_TIMEOUT_MS 8000      // task screen goes back to the face after this
+#define CONFIRM_TIMEOUT_MS 8000   // so does "Done?" if nobody presses
 
 // ---- screen profile. All X/Y below are relative to the visible viewport. ----
 #ifdef PROFILE_SMALL
@@ -99,7 +134,37 @@
 
 enum State { HOME, TASK, CONFIRM };
 
+#if defined(DISPLAY_ST7735)
+class TftScreen : public GFXcanvas1 {
+ public:
+  TftScreen() : GFXcanvas1(128, 64), tft(&SPI, TFT_CS, TFT_DC, TFT_RST) {}
+  bool begin() {
+    SPI.begin(TFT_SCK, -1, TFT_MOSI, TFT_CS);
+    tft.initR(INITR_144GREENTAB);
+    tft.fillScreen(TFT_BG);
+    return true;
+  }
+  void clearDisplay() { fillScreen(0); }
+  void display() {                     // one window write: 128x64 1-bit -> RGB565
+    static uint16_t line[128];
+    const uint8_t *buf = getBuffer();
+    tft.startWrite();
+    tft.setAddrWindow(0, TFT_Y0, 128, 64);
+    for (int y = 0; y < 64; y++) {
+      for (int x = 0; x < 128; x++) line[x] = (buf[y * 16 + x / 8] & (0x80 >> (x & 7))) ? TFT_FG : TFT_BG;
+      tft.writePixels(line, 128);
+    }
+    tft.endWrite();
+  }
+ private:
+  Adafruit_ST7735 tft;
+};
+TftScreen oled;
+#elif defined(DISPLAY_SH1106)
+Adafruit_SH1106G oled(128, 64, &Wire, -1);
+#else
 Adafruit_SSD1306 oled(128, 64, &Wire, -1);
+#endif
 Preferences prefs;
 String task;
 int taskIcon = 0;                // 0 = none, else 1..ICON_COUNT
@@ -361,6 +426,11 @@ void animDone() {
   delay(1200);
 }
 
+// Task screen times out: the face grows back from the corner to the home position.
+void animBack() {
+  for (int i = HOME_SCALE - 1; i >= 0; i--) { showFaceStep(E_OPEN, M_SMILE, i, HOME_SCALE - 1); delay(90); }
+}
+
 void animNod() {
   const int bob[] = {1, 2, 1, 0, 1, 2, 1, 0};
   for (int d : bob) { showHome(E_OPEN, d * NOD_STEP); delay(110); }
@@ -490,6 +560,7 @@ void wifiLoop() {}
 // ---------- state machine ----------
 State state = HOME;
 uint32_t confirmAt = 0;
+uint32_t stateAt = 0;       // when the current state began
 uint32_t lastMinute = 0xFFFFFFFF;
 uint32_t waveStart = 0;
 bool waving = false;
@@ -498,6 +569,7 @@ Eyes lastEyes = E_HALF;   // E_HALF is never produced by idle, so it forces a re
 
 void enter(State s) {
   state = s;
+  stateAt = millis();
   lastEyes = E_HALF;
   lastMinute = 0xFFFFFFFF;
   lastWave = -2;
@@ -513,9 +585,17 @@ void enter(State s) {
 
 void setup() {
   Serial.begin(115200);
-  Wire.begin(5, 6);
+#if defined(DISPLAY_ST7735)
+  oled.begin();
+#else
+  Wire.begin(I2C_SDA, I2C_SCL);
+#ifdef DISPLAY_SH1106
+  if (!oled.begin(0x3C, true)) { for (;;) delay(1000); }
+#else
   if (!oled.begin(SSD1306_SWITCHCAPVCC, 0x3C)) { for (;;) delay(1000); }
+#endif
   Wire.setClock(400000);
+#endif
 #if BUTTON_PIN >= 0
   pinMode(BUTTON_PIN, INPUT_PULLUP);
 #endif
@@ -573,6 +653,7 @@ void loop() {
       Eyes e = idle.eyes(false);
       if (e != lastEyes) { showTask(e, task); lastEyes = e; }
       if (press) enter(CONFIRM);
+      else if (millis() - stateAt > TASK_TIMEOUT_MS) { animBack(); flushInput(); enter(HOME); }
       break;
     }
     case CONFIRM:
@@ -585,7 +666,9 @@ void loop() {
         flushInput();
         enter(HOME);
       } else if (millis() - confirmAt > CONFIRM_TIMEOUT_MS) {
-        enter(TASK);
+        animBack();                          // not done: the task stays stored, back to the face
+        flushInput();
+        enter(HOME);
       }
       break;
   }

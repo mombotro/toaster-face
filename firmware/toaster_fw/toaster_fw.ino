@@ -21,15 +21,15 @@
 // the child marks a task done, so the phone can notify and send the next task.
 //
 // Input:
-//   * BOOT button on GPIO9 (active low)
+//   * BOOT button on GPIO9 (active low); K1 on GPIO8 for the ST7735 board
 //   * serial monitor 115200: Enter = press, "n" = re-arm "Fold laundry", "t <text>" = set task
 // Time (default profile): flash-time clock (BUILD_EPOCH_LOCAL, set by flash.sh). Swap nowEpoch() for the DS3231.
 #include <Wire.h>
 #include <Adafruit_GFX.h>
 #if defined(DISPLAY_ST7735)
 // ESP32-C3 dev board with a built-in 1.44" ST7735 128x128 colour TFT (SPI).
-// The firmware still draws its 128x64 monochrome frames into an off-screen canvas;
-// display() pushes that canvas to the middle of the panel.
+// The firmware draws monochrome frames into a 128x128 off-screen canvas (square profile:
+// time above the 4x face, date below); display() pushes it to the panel in cyan.
 #include <SPI.h>
 #include <Adafruit_ST7735.h>
 #define SSD1306_WHITE 1
@@ -39,8 +39,8 @@
 #define TFT_DC 0
 #define TFT_RST 5
 #define TFT_CS 2
-#define TFT_Y0 32                    // (128 - 64) / 2
-#define TFT_FG ST77XX_WHITE
+#define BUTTON_PIN 8                 // K1 (active low) is the action button on this board
+#define TFT_FG 0x36DF                // cyan #31D8FF (the spec's look) in RGB565
 #define TFT_BG ST77XX_BLACK
 #elif defined(DISPLAY_SH1106)
 // ESP32-C3 Super Mini + 1.3" SH1106 128x64 (requirements doc): I2C SDA=GPIO0, SCL=GPIO1.
@@ -75,7 +75,9 @@
 #ifndef BUILD_EPOCH_LOCAL
 #define BUILD_EPOCH_LOCAL 0UL
 #endif
-#define BUTTON_PIN 9          // -1 to disable
+#ifndef BUTTON_PIN
+#define BUTTON_PIN 9          // BOOT button; -1 to disable
+#endif
 #define DEFAULT_TASK "Fold laundry"
 #define TASK_TIMEOUT_MS 8000      // task screen goes back to the face after this
 #define CONFIRM_TIMEOUT_MS 8000   // so does "Done?" if nobody presses
@@ -105,6 +107,32 @@
   #define WV_X2 53                     // half a cell (1px at 2x) left of frame 1, so the wrist stays put
   #define WV_Y 16
   #define WV_FACE_SHIFT (-6)
+#elif defined(DISPLAY_ST7735)
+  // 128x128 square: time in rows 0-31, the 4x face in rows 32-95, date in rows 96-127.
+  #define VIEW_X 0
+  #define VIEW_Y 0
+  #define VIEW_W 128
+  #define VIEW_H 128
+  #define SHOW_DATE 1
+  #define SQUARE_CLOCK 1               // time above the face, date below (drawDateTime)
+  #define HOME_SCALE 4
+  #define HOME_OX 0
+  #define HOME_OY 32
+  #define SPK_OX 0
+  #define SPK_OY (VIEW_H - 16)
+  #define BOX_X 0
+  #define BOX_Y 0
+  #define BOX_W VIEW_W
+  #define BOX_H (VIEW_H - 16 - 4)      // tall box: task text at size 2-3
+  #define TAIL_LEFT 0
+  #define NOD_STEP 2
+  #define CONFIRM_FULLBOX 0
+  #define ICON_ONLY 0
+  #define WV_SCALE 4
+  #define WV_X1 WAVE_F1_X
+  #define WV_X2 WAVE_F2_X
+  #define WV_Y (WAVE_Y + HOME_OY)      // the hand moves down with the face
+  #define WV_FACE_SHIFT 0
 #else
   #define VIEW_X 0
   #define VIEW_Y 0
@@ -130,6 +158,9 @@
   #define WV_Y WAVE_Y
   #define WV_FACE_SHIFT 0
 #endif
+#ifndef SQUARE_CLOCK
+#define SQUARE_CLOCK 0
+#endif
 
 
 enum State { HOME, TASK, CONFIRM };
@@ -137,7 +168,7 @@ enum State { HOME, TASK, CONFIRM };
 #if defined(DISPLAY_ST7735)
 class TftScreen : public GFXcanvas1 {
  public:
-  TftScreen() : GFXcanvas1(128, 64), tft(&SPI, TFT_CS, TFT_DC, TFT_RST) {}
+  TftScreen() : GFXcanvas1(128, 128), tft(&SPI, TFT_CS, TFT_DC, TFT_RST) {}
   bool begin() {
     SPI.begin(TFT_SCK, -1, TFT_MOSI, TFT_CS);
     tft.initR(INITR_144GREENTAB);
@@ -145,12 +176,12 @@ class TftScreen : public GFXcanvas1 {
     return true;
   }
   void clearDisplay() { fillScreen(0); }
-  void display() {                     // one window write: 128x64 1-bit -> RGB565
+  void display() {                     // one window write: 128x128 1-bit -> RGB565
     static uint16_t line[128];
     const uint8_t *buf = getBuffer();
     tft.startWrite();
-    tft.setAddrWindow(0, TFT_Y0, 128, 64);
-    for (int y = 0; y < 64; y++) {
+    tft.setAddrWindow(0, 0, 128, 128);
+    for (int y = 0; y < 128; y++) {
       for (int x = 0; x < 128; x++) line[x] = (buf[y * 16 + x / 8] & (0x80 >> (x & 7))) ? TFT_FG : TFT_BG;
       tft.writePixels(line, 128);
     }
@@ -250,12 +281,22 @@ void drawDateTime() {
   int h = tm.tm_hour % 12;
   if (h == 0) h = 12;
   char buf[32];
+  oled.setTextColor(SSD1306_WHITE);
+#if SQUARE_CLOCK
+  oled.setTextSize(2);                 // 12x16 per char
+  snprintf(buf, sizeof(buf), "%d:%02d %s", h, tm.tm_min, tm.tm_hour < 12 ? "AM" : "PM");
+  oled.setCursor(VIEW_X + (VIEW_W - (int)strlen(buf) * 12) / 2, VIEW_Y + 9);
+  oled.print(buf);
+  snprintf(buf, sizeof(buf), "%s %s %d", DOW[tm.tm_wday], MON[tm.tm_mon], tm.tm_mday);
+  oled.setCursor(VIEW_X + (VIEW_W - (int)strlen(buf) * 12) / 2, VIEW_Y + 105);
+  oled.print(buf);
+#else
   snprintf(buf, sizeof(buf), "%d:%02d %s, %s %s %d", h, tm.tm_min, tm.tm_hour < 12 ? "AM" : "PM",
            DOW[tm.tm_wday], MON[tm.tm_mon], tm.tm_mday);
   oled.setTextSize(1);
-  oled.setTextColor(SSD1306_WHITE);
   oled.setCursor(VIEW_X + (VIEW_W - (int)strlen(buf) * 6) / 2, VIEW_Y + 4);
   oled.print(buf);
+#endif
 }
 
 // Word-wrap into at most maxLines lines of cols chars. Returns line count, or -1 if it does not fit.

@@ -225,6 +225,30 @@ public class WatchService extends Service {
     // ---------- state ----------
     void changed() { if (onChanged != null) onChanged.run(); }
 
+    // ---------- watch names (kept on this phone, keyed by the watch's Bluetooth address) ----------
+    String nickname(String addr) {
+        try { return new JSONObject(prefs.getString("names", "{}")).optString(addr, ""); }
+        catch (JSONException e) { return ""; }
+    }
+
+    /** The name to show: the user's name for this watch, or the name it advertises. */
+    String nameFor(String addr, Found f) {
+        String n = nickname(addr);
+        return !n.isEmpty() ? n : f != null ? f.name : "watch";
+    }
+
+    /** Empty name: back to the advertised name. */
+    static void rename(String addr, String name) {
+        WatchService s = inst;
+        if (s == null) return;
+        try {
+            JSONObject o = new JSONObject(s.prefs.getString("names", "{}"));
+            if (name.trim().isEmpty()) o.remove(addr); else o.put(addr, name.trim());
+            s.prefs.edit().putString("names", o.toString()).apply();
+        } catch (JSONException ignored) {}
+        s.changed();
+    }
+
     void setStatus(String s) {
         status = s;
         getSystemService(NotificationManager.class).notify(NOTIF_FG, fgNotification(s));
@@ -351,7 +375,7 @@ public class WatchService extends Service {
         connecting = true;
         discoveryStarted = false;
         connectedAddress = addr;
-        setStatus("Connecting to " + f.name + "…");
+        setStatus("Connecting to " + nameFor(addr, f) + "…");
         stopScan();
         gatt = f.dev.connectGatt(this, false, gattCb, BluetoothDevice.TRANSPORT_LE);
     }
@@ -443,7 +467,7 @@ public class WatchService extends Service {
         ready = true;
         prefs.edit().putString("last_address", connectedAddress).apply();
         Found f = found.get(connectedAddress);
-        setStatus("Connected to " + (f != null ? f.name : "watch"));
+        setStatus("Connected to " + nameFor(connectedAddress, f));
 
         if (statusC != null) {
             enqueue(() -> {

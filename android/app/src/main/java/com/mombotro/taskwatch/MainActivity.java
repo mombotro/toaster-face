@@ -2,6 +2,7 @@ package com.mombotro.taskwatch;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
@@ -258,6 +259,25 @@ public class MainActivity extends Activity {
         resetForm();
     }
 
+    // Name a watch so two can be told apart. Empty = back to its own name (shown as the hint).
+    void renameDialog(String addr, String advertised) {
+        WatchService s = WatchService.inst;
+        if (s == null) return;
+        EditText name = new EditText(this);
+        name.setSingleLine(true);
+        name.setHint(advertised);
+        name.setFilters(new InputFilter[]{new InputFilter.LengthFilter(24)});
+        name.setText(s.nickname(addr));
+        name.setSelection(name.getText().length());
+        new AlertDialog.Builder(this)
+                .setTitle("Name this watch")
+                .setView(name)
+                .setPositiveButton("Save", (d, w) -> WatchService.rename(addr, name.getText().toString()))
+                .setNeutralButton("Reset", (d, w) -> WatchService.rename(addr, ""))
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
     void refresh() {
         WatchService s = WatchService.inst;
         boolean ready = s != null && s.ready;
@@ -279,15 +299,17 @@ public class MainActivity extends Activity {
             for (Map.Entry<String, WatchService.Found> e : es) {
                 String addr = e.getKey();
                 boolean isConn = ready && addr.equals(s.connectedAddress);
-                Button btn = button(e.getValue().name + (isConn ? "   ✓ connected" : "   tap to connect  ·  " + e.getValue().rssi + " dBm"),
+                Button btn = button(s.nameFor(addr, e.getValue()) + (isConn ? "   ✓ connected" : "   tap to connect  ·  " + e.getValue().rssi + " dBm"),
                         isConn ? CYAN : PANEL, isConn ? Color.BLACK : FG, false);
                 btn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
                 btn.setTextSize(16);
                 btn.setOnClickListener(v -> WatchService.connectTo(addr));
+                btn.setOnLongClickListener(v -> { renameDialog(addr, e.getValue().name); return true; });
                 LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, dp(52));
                 p.bottomMargin = dp(8);
                 watchList.addView(btn, p);
             }
+            watchList.addView(text("Long-press a watch to name it", 13, MUTED, false));
         }
 
         queueList.removeAllViews();

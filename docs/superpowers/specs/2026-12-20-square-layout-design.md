@@ -11,7 +11,7 @@ The ESP32-C3 dev board with the built-in 128x128 ST7735 TFT shows the firmware's
 
 ## Non-goals and anti-goals
 - No new controls in this pass. K2 stays unused here.
-- **Next pass (owner):** K2 changes the screen colour. This departs from the spec's one-button rule, at the owner's request. K2's GPIO is not found yet.
+- **Next pass (owner's request):** K2 (GPIO10) changes the screen colour. This departs from the spec's one-button rule, at the owner's request.
 - No redrawn, smoothed or non-integer-scaled face or hand. Pixel-true only.
 - No change to the SSD1306, SH1106 or PROFILE_SMALL builds.
 

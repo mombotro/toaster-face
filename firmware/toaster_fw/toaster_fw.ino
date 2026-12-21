@@ -22,6 +22,7 @@
 //
 // Input:
 //   * BOOT button on GPIO9 (active low); K1 on GPIO8 for the ST7735 board
+//   * ST7735 board only: K2 on GPIO10 changes the screen colour (saved across power-off)
 //   * serial monitor 115200: Enter = press, "n" = re-arm "Fold laundry", "t <text>" = set task
 // Time (default profile): flash-time clock (BUILD_EPOCH_LOCAL, set by flash.sh). Swap nowEpoch() for the DS3231.
 #include <Wire.h>
@@ -40,7 +41,11 @@
 #define TFT_RST 5
 #define TFT_CS 2
 #define BUTTON_PIN 8                 // K1 (active low) is the action button on this board
-#define TFT_FG 0x36DF                // cyan #31D8FF (the spec's look) in RGB565
+#define COLOR_PIN 10                 // K2 (active low) steps through COLORS; the choice is saved
+// Foreground colours (RGB565). The first is cyan #31D8FF, the spec's look.
+static const uint16_t COLORS[] = {0x36DF /*cyan*/, 0xFFFF /*white*/, 0x07E0 /*green*/,
+                                  0xFD80 /*amber*/, 0xFB78 /*pink*/};
+#define COLOR_COUNT (sizeof(COLORS) / sizeof(COLORS[0]))
 #define TFT_BG ST77XX_BLACK
 #elif defined(DISPLAY_SH1106)
 // ESP32-C3 Super Mini + 1.3" SH1106 128x64 (requirements doc): I2C SDA=GPIO0, SCL=GPIO1.
@@ -176,19 +181,21 @@ class TftScreen : public GFXcanvas1 {
     return true;
   }
   void clearDisplay() { fillScreen(0); }
+  void setColor(uint16_t c) { fg = c; }
   void display() {                     // one window write: 128x128 1-bit -> RGB565
     static uint16_t line[128];
     const uint8_t *buf = getBuffer();
     tft.startWrite();
     tft.setAddrWindow(0, 0, 128, 128);
     for (int y = 0; y < 128; y++) {
-      for (int x = 0; x < 128; x++) line[x] = (buf[y * 16 + x / 8] & (0x80 >> (x & 7))) ? TFT_FG : TFT_BG;
+      for (int x = 0; x < 128; x++) line[x] = (buf[y * 16 + x / 8] & (0x80 >> (x & 7))) ? fg : TFT_BG;
       tft.writePixels(line, 128);
     }
     tft.endWrite();
   }
  private:
   Adafruit_ST7735 tft;
+  uint16_t fg = COLORS[0];
 };
 TftScreen oled;
 #elif defined(DISPLAY_SH1106)
@@ -624,6 +631,24 @@ void enter(State s) {
   }
 }
 
+#ifdef COLOR_PIN
+static uint8_t colorIdx = 0;
+// K2: next colour, saved, and the current screen redrawn in it at once.
+void colorButton() {
+  static bool last = true;
+  static uint32_t lastChange = 0;
+  bool now = digitalRead(COLOR_PIN);
+  if (now == last || millis() - lastChange < 50) return;
+  lastChange = millis();
+  last = now;
+  if (now) return;                         // act on press, not release
+  colorIdx = (colorIdx + 1) % COLOR_COUNT;
+  prefs.putUChar("color", colorIdx);
+  oled.setColor(COLORS[colorIdx]);
+  oled.display();
+}
+#endif
+
 void setup() {
   Serial.begin(115200);
 #if defined(DISPLAY_ST7735)
@@ -646,6 +671,11 @@ void setup() {
   task = prefs.getString("task", "");
   taskIcon = prefs.getInt("icon", 0);
   doneCount = prefs.getUChar("done", 0);
+#ifdef COLOR_PIN
+  pinMode(COLOR_PIN, INPUT_PULLUP);
+  colorIdx = prefs.getUChar("color", 0) % COLOR_COUNT;
+  oled.setColor(COLORS[colorIdx]);
+#endif
   Serial.printf("task = \"%s\"\n", task.c_str());
   enter(HOME);   // the stored task waits for a press, as when switched back on
   waving = hasTask() && prefs.getBool("new", false);   // unread task: keep waving after power-up
@@ -656,6 +686,9 @@ void setup() {
 
 void loop() {
   bool press = pressed();
+#ifdef COLOR_PIN
+  colorButton();
+#endif
   wifiLoop();
   if (pendingFlag) {                       // new task from the phone: replace, go home, wave
     String t = String(pendingTask);

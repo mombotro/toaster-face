@@ -22,13 +22,14 @@
 //
 // Input:
 //   * BOOT button on GPIO9 (active low); K1 on GPIO8 for the ST7735 board
-//   * ST7735 board only: K2 on GPIO10 changes the screen colour (saved across power-off)
+//   * ST7735 board only: K2 on GPIO10 changes the screen colour (saved across power-off);
+//     hold BOOT (GPIO9) 2 s for soft off, press BOOT to wake
 //   * serial monitor 115200: Enter = press, "n" = re-arm "Fold laundry", "t <text>" = set task
 // Time (default profile): flash-time clock (BUILD_EPOCH_LOCAL, set by flash.sh). Swap nowEpoch() for the DS3231.
 #include <Wire.h>
 #include <Adafruit_GFX.h>
 #if defined(DISPLAY_ST7735)
-// ESP32-C3 dev board with a built-in 1.44" ST7735 128x128 colour TFT (SPI).
+// ESP32-C3 dev board with a built-in 1.44" ST7735 128x128 colour TFT (SPI). Backlight on GPIO6.
 // The firmware draws monochrome frames into a 128x128 off-screen canvas (square profile:
 // time above the 4x face, date below); display() pushes it to the panel in cyan.
 #include <SPI.h>
@@ -42,6 +43,9 @@
 #define TFT_CS 2
 #define BUTTON_PIN 8                 // K1 (active low) is the action button on this board
 #define COLOR_PIN 10                 // K2 (active low) steps through COLORS; the choice is saved
+#define POWER_PIN 9                  // BOOT: hold POWER_HOLD_MS for soft off, press to wake
+#define POWER_HOLD_MS 2000
+#define BL_PIN 6                     // backlight, active high (LOW = off)
 // Foreground colours (RGB565). The first is cyan #31D8FF, the spec's look.
 static const uint16_t COLORS[] = {0x36DF /*cyan*/, 0xFFFF /*white*/, 0x07E0 /*green*/,
                                   0xFD80 /*amber*/, 0xFB78 /*pink*/};
@@ -178,10 +182,31 @@ class TftScreen : public GFXcanvas1 {
     SPI.begin(TFT_SCK, -1, TFT_MOSI, TFT_CS);
     tft.initR(INITR_144GREENTAB);
     tft.fillScreen(TFT_BG);
+#if BL_PIN >= 0
+    pinMode(BL_PIN, OUTPUT); digitalWrite(BL_PIN, HIGH);
+#endif
     return true;
   }
   void clearDisplay() { fillScreen(0); }
   void setColor(uint16_t c) { fg = c; }
+  void sleep(bool on) {                // panel off + sleep (and backlight off, if it has a pin)
+    if (on) {
+      tft.enableDisplay(false);
+      tft.enableSleep(true);
+#if BL_PIN >= 0
+      digitalWrite(BL_PIN, LOW);
+      gpio_hold_en((gpio_num_t)BL_PIN);  // light sleep swaps pins to a floating sleep config; hold it low
+#endif
+    } else {
+#if BL_PIN >= 0
+      gpio_hold_dis((gpio_num_t)BL_PIN);
+      digitalWrite(BL_PIN, HIGH);
+#endif
+      tft.enableSleep(false);
+      delay(120);                      // ST7735: wait after sleep-out before the next command
+      tft.enableDisplay(true);
+    }
+  }
   void display() {                     // one window write: 128x128 1-bit -> RGB565
     static uint16_t line[128];
     const uint8_t *buf = getBuffer();
@@ -539,10 +564,12 @@ void bleBegin() {
   NimBLEService* svc = server->createService(SVC_UUID);
   taskChar = svc->createCharacteristic(TASK_UUID,
       NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
-  taskChar->setCallbacks(new TaskWrite());
+  static TaskWrite taskWriteCb;        // static: bleBegin() runs again after soft off
+  taskChar->setCallbacks(&taskWriteCb);
   taskChar->setValue(task.c_str());
   NimBLECharacteristic* timeChar = svc->createCharacteristic(TIME_UUID, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
-  timeChar->setCallbacks(new TimeWrite());
+  static TimeWrite timeWriteCb;
+  timeChar->setCallbacks(&timeWriteCb);
   statusChar = svc->createCharacteristic(STATUS_UUID, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
   publishStatus();
   svc->start();
@@ -649,6 +676,38 @@ void colorButton() {
 }
 #endif
 
+#ifdef POWER_PIN
+// Soft off (BOOT held): panel asleep, BLE shut down, chip in light sleep until BOOT is pressed.
+// Not a true off: the board's regulator and the chip in light sleep still draw a little from the battery.
+// Light sleep, not deep sleep: on the C3 only GPIO0-5 can wake deep sleep, and the screen uses them.
+// The clock keeps running through light sleep.
+void softOff() {
+  oled.sleep(true);
+  taskChar = statusChar = nullptr;
+  NimBLEDevice::deinit(true);
+  while (digitalRead(POWER_PIN) == LOW) delay(10);      // wait for the hold to be let go
+  delay(50);
+  Serial.flush();
+  gpio_wakeup_enable((gpio_num_t)POWER_PIN, GPIO_INTR_LOW_LEVEL);
+  esp_sleep_enable_gpio_wakeup();
+  esp_light_sleep_start();
+  gpio_wakeup_disable((gpio_num_t)POWER_PIN);
+  while (digitalRead(POWER_PIN) == LOW) delay(10);      // the waking press does nothing else
+  delay(50);
+  bleBegin();
+  oled.sleep(false);
+  flushInput();
+  enter(HOME);
+}
+
+void powerButton() {
+  static uint32_t downAt = 0;
+  if (digitalRead(POWER_PIN) == HIGH) { downAt = 0; return; }
+  if (!downAt) downAt = millis() | 1;
+  else if (millis() - downAt >= POWER_HOLD_MS) { downAt = 0; softOff(); }
+}
+#endif
+
 void setup() {
   Serial.begin(115200);
 #if defined(DISPLAY_ST7735)
@@ -671,6 +730,9 @@ void setup() {
   task = prefs.getString("task", "");
   taskIcon = prefs.getInt("icon", 0);
   doneCount = prefs.getUChar("done", 0);
+#ifdef POWER_PIN
+  pinMode(POWER_PIN, INPUT_PULLUP);
+#endif
 #ifdef COLOR_PIN
   pinMode(COLOR_PIN, INPUT_PULLUP);
   colorIdx = prefs.getUChar("color", 0) % COLOR_COUNT;
@@ -688,6 +750,9 @@ void loop() {
   bool press = pressed();
 #ifdef COLOR_PIN
   colorButton();
+#endif
+#ifdef POWER_PIN
+  powerButton();
 #endif
   wifiLoop();
   if (pendingFlag) {                       // new task from the phone: replace, go home, wave
